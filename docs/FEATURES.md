@@ -139,7 +139,8 @@ The full list, for people who want the details. The [README](../README.md) has t
 - **Portrait.** Rotate the iPad, and the Mac display becomes a vertical
   monitor.
 - **ProMotion.** The Mac can follow a 120 Hz iPad Pro, or stay at a fixed 60 Hz.
-  One iPad Pro user reports 100 to 110 fps. The developer tests at 60 Hz only.
+  An iPad Pro user on Reddit reports a steady frame rate above 110 fps on the
+  latest build. The developer tests at 60 Hz only.
 - **Several iPads at once.** Each iPad is its own display (not yet tested
   with two iPads). Audio goes to the first iPad that turns it on.
 - **Next to Sidecar and DisplayLink.** The Mac app is designed to ignore another

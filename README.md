@@ -152,7 +152,8 @@ Or with the disk image:
 
 1. In the Setup Assistant on the Mac, keep **USB‑C** and allow **Screen Recording**.
    Allow **Accessibility** too if you want to control the Mac from the iPad.
-2. Connect the iPad with a USB‑C **data** cable and open WiredDisplay on it.
+2. Connect the iPad with a USB‑C **data** cable and open WiredDisplay on it. For Pro
+   bitrate, use a 10 Gb/s USB‑C or Thunderbolt cable.
 3. Check that both screens show the same 6-digit code, then accept it on both.
 4. Optional: in the menu bar popover, turn on **Touch, Pencil & Keyboard**, and choose a
    **Display Space** and a **Quality** preset.
@@ -169,7 +170,7 @@ Bahasa Indonesia.
 
 The developer uses one setup every day: a Mac mini (M6) with an iPad Air 13‑inch (M2),
 over USB‑C at 60 Hz. Users have reported a MacBook Pro, a Mac mini (M1) and an iPad Pro
-at 100 to 110 fps. Other combinations that meet the requirements should work, but
+that holds above 110 fps. Other combinations that meet the requirements should work, but
 nobody has confirmed them yet.
 
 [COMPATIBILITY.md](docs/COMPATIBILITY.md) lists every report. If you try WiredDisplay on

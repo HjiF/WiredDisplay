@@ -12,8 +12,15 @@ separates what the apps require, what has been tested, and what users have repor
 | Mac | Apple silicon (M1 or later), macOS 14 Sonoma. The download contains no Intel code. |
 | iPad | iPadOS 17 |
 | Cable | USB‑C **data** cable. Charge-only cables do not work. |
+| Cable for **Pro bitrate** | A 10 Gb/s USB‑C or Thunderbolt cable is recommended. Pro bitrate needs a link of at least 5 Gb/s. |
 | Wi‑Fi (optional) | The same local network, after pairing once over the cable |
 | Permission | Screen Recording on the Mac. Accessibility for touch, Pencil and keyboard. |
+
+**Why the cable matters.** Pro bitrate sends up to 200 Mb/s, which keeps fast motion
+clearer. It turns on only when the Mac and the iPad connect at 5 Gb/s or more. On a slower
+cable WiredDisplay still works, at a lower bitrate. The iPad's port counts too: the iPad
+(10th generation), for example, has a USB 2 port, so a faster cable makes no difference
+there.
 
 ## Tested by the developer
 
@@ -28,7 +35,7 @@ The developer has not reproduced these.
 | Mac | iPad | Version | Result |
 |---|---|---|---|
 | Mac mini (M1), macOS 26.0.1 | iPad (10th generation) | 0.3.3, 0.4.0 | Smooth on 0.3.3, lag on 0.4.0 ([issue 1](https://github.com/sibawono/WiredDisplay/issues/1)). A fix shipped in 0.5.1. The reporter has not confirmed it yet. |
-| Not recorded | iPad Pro, 120 Hz | After the 0.5.14 changes | Above 100 fps, up to about 110 fps |
+| Not recorded | iPad Pro, 120 Hz | Latest build when reported, December 2026 | Holds above 110 fps. An earlier report gave 100 to 110 fps, after the 0.5.14 changes. |
 | MacBook Pro, model not recorded | Not recorded | Before 0.5.17 | In use. Mac speaker playback was silent; 0.5.17 includes a fix. |
 
 **Add yours:** [send a compatibility report](https://github.com/sibawono/WiredDisplay/issues/new?template=compatibility_report.yml).
@@ -38,7 +45,6 @@ help most. A report that something failed is as useful as one that it worked.
 ## Not tested
 
 - A MacBook Air, iMac or Mac Studio, and a MacBook by the developer.
-- A full 120 Hz on an iPad Pro.
 - Two iPads at the same time.
 - Running next to Sidecar or a DisplayLink monitor.
 - Intel Macs. The download does not run on them, and nobody has tried a source build.

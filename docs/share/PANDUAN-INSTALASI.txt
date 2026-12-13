@@ -14,7 +14,8 @@ Requirements
 - Mac running macOS 14 (Sonoma) or newer and Apple silicon (M1 or newer). Intel Macs
   are not supported by the download.
 - iPad running iPadOS 17 or newer.
-- A USB-C data cable (not charge-only).
+- A USB-C data cable (not charge-only). For Pro bitrate, a 10 Gb/s USB-C or
+  Thunderbolt cable is recommended.
 
 1. Install the Mac Host
 -----------------------
@@ -86,7 +87,8 @@ Yang Dibutuhkan
 - Mac dengan macOS 14 (Sonoma) atau lebih baru dan Apple silicon (M1 atau lebih baru). Mac
   Intel tidak didukung oleh unduhan ini.
 - iPad dengan iPadOS 17 atau lebih baru.
-- Kabel USB-C yang mendukung data (bukan kabel khusus charging).
+- Kabel USB-C yang mendukung data (bukan kabel khusus charging). Untuk Pro
+  bitrate, disarankan kabel USB-C 10 Gb/s atau Thunderbolt.
 
 1. Pasang App Mac (Host)
 ------------------------

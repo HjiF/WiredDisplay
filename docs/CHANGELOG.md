@@ -4408,3 +4408,17 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** a new entry after "Audio both ways" explains Left, Right, Above and Standard, and says that the user picks the position on the Mini Desk Map.
 
 **Verified:** wording checked against `Shared/HostCore/AcousticStage.swift` and P1-243; `scripts/check-product-facts.py` passes.
+
+## CHANGE ID: P1-267 — An iPad Pro user confirms more than 110 fps
+
+**Report (passed on by the owner):** a Reddit user confirms that an iPad Pro holds above 110 Hz on the latest build.
+
+**Change:** `docs/COMPATIBILITY.md` lists this under user reports instead of "Not tested". `README.md`, `docs/FEATURES.md` and `docs/product-facts.json` use the new figure.
+
+**Still open:** the Mac, iPad model, exact version, connection, preset and how the rate was read are not recorded. The developer has no ProMotion iPad, so the documents do not promise 120 fps.
+
+## CHANGE ID: P1-268 — Cable advice for Pro bitrate
+
+**Request (owner):** say that Pro bitrate works best with a 10 Gb/s USB-C or Thunderbolt cable.
+
+**Change:** `docs/COMPATIBILITY.md`, `README.md` and the guide (EN and ID) recommend that cable. `docs/COMPATIBILITY.md` also gives the minimum of 5 Gb/s from `EncoderRateLimits.isUSBSuperSpeed`, and says that the iPad's port limits the speed too.
