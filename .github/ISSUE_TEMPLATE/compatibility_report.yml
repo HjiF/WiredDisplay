@@ -1,0 +1,71 @@
+name: Compatibility Report
+description: Tell us how WiredDisplay runs on your Mac and iPad, whether it worked or not
+title: "[Setup]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying WiredDisplay. Please leave out serial numbers, UDIDs, account names and device names.
+        The result may be added to docs/COMPATIBILITY.md, without your name.
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and macOS version
+      placeholder: "e.g. MacBook Air (M3), macOS 26.2"
+    validations:
+      required: true
+  - type: input
+    id: ipad
+    attributes:
+      label: iPad model and iPadOS version
+      placeholder: "e.g. iPad Pro 11-inch (M4), iPadOS 27.1"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: WiredDisplay version
+      description: "On the Mac: Settings › About."
+      placeholder: "e.g. 0.5.18 (build 34)"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options:
+        - USB-C cable
+        - Local Wi-Fi
+        - Both
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How did it go?
+      options:
+        - Works well
+        - Works, with problems
+        - Connects, but not usable
+        - Could not install or connect
+    validations:
+      required: true
+  - type: checkboxes
+    id: used
+    attributes:
+      label: What did you use?
+      options:
+        - label: Extra display
+        - label: Only display (no monitor)
+        - label: Touch
+        - label: Apple Pencil
+        - label: Keyboard or trackpad
+        - label: Audio or microphone
+        - label: Camera
+        - label: Touch ID / Face ID
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything we should know? (optional)
+      description: "Frame rate from Live Stats, the cable, the video-call app you used, or what went wrong."

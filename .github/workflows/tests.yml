@@ -25,3 +25,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
           "$RUNNER_TEMP/venv/bin/python" -I scripts/gen-protocol-vectors.py --check
+  documents:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Public documents match the product facts
+        run: |
+          python3 -m unittest discover -s Tests/Scripts
+          python3 scripts/check-product-facts.py

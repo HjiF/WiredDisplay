@@ -1,0 +1,68 @@
+{
+  "$comment": "Single source of product facts for the README, the guide, the website and press copy. Version, build, macOS and iPadOS minimums are NOT repeated here: scripts/check-product-facts.py reads them from scripts/build-host-app.sh and the iPad project, which always win. Public release data comes from GitHub Releases. Update 'checked' whenever you re-verify an entry.",
+  "checked": "2026-12-13",
+  "product": {
+    "name": "WiredDisplay",
+    "stage": "public beta",
+    "category": "iPad as a display for Mac",
+    "promise": "Make your iPad a full-time companion to your Mac.",
+    "license": "GPL-3.0",
+    "telemetry": "none"
+  },
+  "links": {
+    "repository": "https://github.com/sibawono/WiredDisplay",
+    "releases": "https://github.com/sibawono/WiredDisplay/releases/latest",
+    "discussions": "https://github.com/sibawono/WiredDisplay/discussions",
+    "testflight": "https://testflight.apple.com/join/Jv2ZT4GU"
+  },
+  "homebrew": "brew install --cask sibawono/tap/wireddisplay",
+  "release_architectures": ["arm64"],
+  "distribution": {
+    "developer_id_signed": true,
+    "notarized": true,
+    "evidence": "v0.5.18 DMG downloaded 2026-12-13: SHA-256 matches GitHub, spctl reports 'Notarized Developer ID', the DMG has a stapled ticket, lipo reports arm64 only"
+  },
+  "tested_setups": [
+    {"mac": "Mac mini (M6)", "ipad": "iPad Air 13-inch (M2)", "connection": "USB-C", "refresh": "60 Hz", "source": "developer", "evidence": "docs/M0_BASELINE.md"}
+  ],
+  "reported_setups": [
+    {"mac": "Mac mini (M1)", "ipad": "iPad (10th generation)", "connection": "USB", "result": "Smooth on 0.3.3; lag on 0.4.0. A fix shipped in 0.5.1, not yet confirmed by the reporter.", "evidence": "https://github.com/sibawono/WiredDisplay/issues/1"},
+    {"mac": "Not recorded", "ipad": "iPad Pro (120 Hz)", "connection": "Not recorded", "result": "Above 100 fps, up to about 110 fps, before 0.5.16.", "evidence": "docs/CHANGELOG.md P1-247"},
+    {"mac": "MacBook Pro (model not recorded)", "ipad": "Not recorded", "connection": "Not recorded", "result": "Streaming in use. Mac speaker playback was silent; a fix followed in P1-254.", "evidence": "docs/CHANGELOG.md P1-254"}
+  ],
+  "claim_statuses": {
+    "VERIFIED_HARDWARE": "The developer used it on the tested setup.",
+    "VERIFIED_RELEASE_ARTIFACT": "Checked in the published download.",
+    "VERIFIED_SOFTWARE": "Covered by unit tests or code inspection.",
+    "IMPLEMENTED_NOT_HARDWARE_TESTED": "In the app, not run by the developer on the hardware it targets.",
+    "COMMUNITY_REPORTED": "A user reported it; the developer has not reproduced it.",
+    "CONDITIONAL": "Works only with the listed prerequisites.",
+    "KNOWN_LIMITATION": "Documented limit.",
+    "UNSUPPORTED": "Does not work, or must not be claimed."
+  },
+  "claims": [
+    {"id": "display-extend", "status": "VERIFIED_HARDWARE", "wording": "Creates a real virtual display that macOS treats as another monitor.", "evidence": ["docs/M0_BASELINE.md", "macOSHost/Display/CVirtualDisplay"], "conditions": "Screen Recording permission. Uses the private CGVirtualDisplay API."},
+    {"id": "apple-silicon", "status": "VERIFIED_RELEASE_ARTIFACT", "wording": "The download needs a Mac with Apple silicon.", "evidence": ["https://github.com/sibawono/WiredDisplay/releases/tag/v0.5.18"], "conditions": "The released app contains arm64 code only."},
+    {"id": "macbook", "status": "COMMUNITY_REPORTED", "wording": "Used on a MacBook Pro by a user; not tested by the developer.", "evidence": ["docs/CHANGELOG.md"], "conditions": "Record model and macOS version before any stronger claim."},
+    {"id": "headless", "status": "CONDITIONAL", "wording": "The iPad can be the only screen of a Mac mini once you are logged in.", "evidence": ["docs/M0_BASELINE.md", "docs/RISKS.md"], "conditions": "Nothing is shown at the login window after a restart, at FileVault unlock or in Recovery. Keep another way in."},
+    {"id": "usb-c", "status": "VERIFIED_HARDWARE", "wording": "Streams over a USB-C data cable without using the network.", "evidence": ["docs/CAPABILITY_MATRIX.md"], "conditions": "The cable must carry data."},
+    {"id": "wifi", "status": "CONDITIONAL", "wording": "Optional encrypted local Wi-Fi for an iPad already paired over the cable.", "evidence": ["docs/M0_BASELINE.md", "SECURITY.md"], "conditions": "First pairing is over USB-C."},
+    {"id": "hidpi", "status": "VERIFIED_HARDWARE", "wording": "Retina (HiDPI) text with four display sizes.", "evidence": ["docs/M0_BASELINE.md"], "conditions": "Tested at 60 Hz on iPad Air 13-inch (M2)."},
+    {"id": "color-444", "status": "CONDITIONAL", "wording": "The Ultra preset encodes 4:4:4 colour at 10 bits.", "evidence": ["docs/M0_BASELINE.md"], "conditions": "Older iPads may step down automatically. End-to-end chroma has not been measured."},
+    {"id": "promotion", "status": "COMMUNITY_REPORTED", "wording": "Can follow a 120 Hz iPad Pro; one user reports 100 to 110 fps.", "evidence": ["docs/CHANGELOG.md", "docs/M0_BASELINE.md"], "conditions": "One report, sent privately to the developer. Mac, iPad model, app version, connection, preset and how the rate was read were not recorded. The developer has no ProMotion iPad. Never promise 120 fps."},
+    {"id": "cursor-latency", "status": "CONDITIONAL", "wording": "The pointer position crosses the cable in about 1 ms on the test setup.", "evidence": ["docs/CHANGELOG.md"], "conditions": "Transport time only. Not touch-to-pixel or end-to-end latency."},
+    {"id": "touch", "status": "VERIFIED_HARDWARE", "wording": "Tap, scroll, drag, pinch and right-click from the iPad.", "evidence": ["docs/M0_BASELINE.md", "Shared/Session/TouchInterpreter.swift"], "conditions": "Off until allowed; needs Accessibility permission. Pinch and rotate are implemented but not recorded as hardware-verified. Sidecar also has broad touch support from macOS 27 and iPadOS 27."},
+    {"id": "pencil", "status": "CONDITIONAL", "wording": "Apple Pencil can click, drag and draw.", "evidence": ["docs/M0_BASELINE.md"], "conditions": "Pressure has not been verified end to end."},
+    {"id": "keyboard", "status": "VERIFIED_HARDWARE", "wording": "Magic Keyboard and trackpad attached to the iPad control the Mac.", "evidence": ["docs/M0_BASELINE.md"], "conditions": "Three- and four-finger trackpad swipes stay with iPadOS."},
+    {"id": "audio", "status": "CONDITIONAL", "wording": "Mac sound plays on the iPad, and the iPad microphone works on the Mac.", "evidence": ["docs/CAPABILITY_MATRIX.md"], "conditions": "Optional audio driver."},
+    {"id": "camera", "status": "CONDITIONAL", "wording": "The iPad front camera can be a webcam for the Mac.", "evidence": ["docs/M0_BASELINE.md", "docs/CHANGELOG.md"], "conditions": "Optional camera extension. FaceTime, Zoom, Teams and WhatsApp were tested with the earlier OBS-based path; no per-app test is recorded for the built-in extension."},
+    {"id": "touch-id", "status": "CONDITIONAL", "wording": "Optional: approve some Mac password prompts with Touch ID or Face ID on the iPad.", "evidence": ["SECURITY.md", "docs/M0_BASELINE.md"], "conditions": "Opt-in install as administrator. The Mac password still works and is still needed after a restart. Needs a security review before it leads a campaign."},
+    {"id": "different-accounts", "status": "VERIFIED_SOFTWARE", "wording": "Pairs with a 6-digit code; no shared Apple Account needed.", "evidence": ["SECURITY.md", "Shared/Session"], "conditions": "TestFlight itself needs an Apple Account on the iPad."},
+    {"id": "local-only", "status": "VERIFIED_SOFTWARE", "wording": "No telemetry and no relay server.", "evidence": ["SECURITY.md"], "conditions": "The Mac app asks GitHub for the latest release; that request sends no device identifier."},
+    {"id": "multi-ipad", "status": "IMPLEMENTED_NOT_HARDWARE_TESTED", "wording": "Designed to run several iPads at once; not tested with two.", "evidence": ["docs/M0_BASELINE.md"], "conditions": "Do not promote."},
+    {"id": "coexistence", "status": "IMPLEMENTED_NOT_HARDWARE_TESTED", "wording": "Designed to run next to Sidecar and DisplayLink; not tested.", "evidence": ["docs/DECISIONS.md"], "conditions": "Do not promote."},
+    {"id": "wake-sleeping-mac", "status": "KNOWN_LIMITATION", "wording": "The iPad cannot wake a Mac from system sleep.", "evidence": ["docs/POWER_LOCK_WAKE.md"], "conditions": "Keep the Mac awake avoids idle sleep."},
+    {"id": "reboot-replug", "status": "KNOWN_LIMITATION", "wording": "After a restart the cable sometimes needs replugging.", "evidence": ["docs/BUG_LOG.md"], "conditions": "BUG-037."},
+    {"id": "intel", "status": "UNSUPPORTED", "wording": "The download does not run on Intel Macs.", "evidence": ["https://github.com/sibawono/WiredDisplay/releases/tag/v0.5.18"], "conditions": "A source build for Intel has not been tried."}
+  ]
+}

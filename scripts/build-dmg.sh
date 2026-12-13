@@ -2,7 +2,7 @@
 # Builds dist/WiredDisplay-<version>.dmg: the host app and an Applications
 # shortcut on a drawn background (scripts/dmg/make-background.py), and below
 # them one "Extras" folder with README and Panduan Instalasi.
-# The iPad app is distributed via TestFlight (SignRelay.app is no longer bundled).
+# The iPad app is distributed via TestFlight.
 # The audio driver and iPad Touch ID / Face ID unlock are installed from the app
 # itself (Setup Assistant on first launch, and the Audio and Touch ID & Security
 # tabs), which carries them prebuilt; the DMG has no separate installer scripts.

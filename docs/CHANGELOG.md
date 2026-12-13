@@ -4380,3 +4380,23 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 - Recorded v0.5.17 (build 29, tag `v0.5.17`) as the latest public release, pointed to `docs/CHANGELOG.md` for 0.5.10–0.5.18 changes, and kept 0.5.9 (build 20) and older entries as historical notes.
 
 **VERIFICATION:** Verified `CFBundleShortVersionString`/`CFBundleVersion` (`0.5.18` / `34`) in `scripts/build-host-app.sh`, `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION` (`0.5.18` / `34`) in `iPadOSClient/WiredDisplayClient/WiredDisplayClient.xcodeproj/project.pbxproj`, and `github/main:scripts/build-host-app.sh` (`0.5.17` / `29`), and reviewed `git diff`. No product code changed, so `swift build` and `swift test` were not run.
+
+## CHANGE ID: P1-265 — Public documents match the product, with a check that keeps them so
+
+**Why:** the documents said "any iPad" and "Apple Silicon recommended", but the 0.5.18 release binary is arm64 only and the developer has tested one Mac and one iPad. The README opened with features before it said what the app is for.
+
+**Change:**
+- **`docs/product-facts.json`:** one list of links, tested setups and claims, each with a status and evidence. Version and OS minimums are read from the build files, not copied.
+- **`scripts/check-product-facts.py`:** checks versions, claims, wording, the TestFlight link, the DMG version, local links and anchors. `--online` also checks external links. It runs in CI (`documents` job) with `Tests/Scripts`.
+- **`README.md`:** what the app does for you, download links and requirements first; technical details are footnotes; the developer's own story of why the app exists; a dated comparison with Sidecar, Luna Display and Duet; the long feature list moved to `docs/FEATURES.md`.
+- **`docs/COMPATIBILITY.md`, `CONTRIBUTING.md`, a compatibility report form and a pull request template.**
+- **`docs/share/PANDUAN-INSTALASI.txt`:** Apple silicon is required; no promise of 120 Hz.
+- **`docs/images/demo.webp`:** the connection title no longer shows the owner's Mac name. The title is redrawn in 23 frames, without blur. The publish scan reads text only, so it never saw this.
+- **`docs/images/ipad-controls.webp`:** a real capture of the iPad Controls panel, added to the README. The computer name reads "Mac mini" and other apps' menu bar icons are removed.
+- **Price:** the README no longer makes a statement about price, and the checker rejects one.
+- **SignRelay:** its screenshot and the last script comment are removed; the iPad app is on TestFlight.
+- **`AGENTS.md`:** 0.5.18 is published, and SignRelay is retired.
+
+**Verified:** 13 script tests; the checker reports 0 errors and 0 warnings online. No app code changed, so `swift test` was not run.
+
+**Not done:** the form uses a `compatibility` label that does not exist on GitHub yet.
