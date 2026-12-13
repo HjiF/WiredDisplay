@@ -96,11 +96,21 @@ screen, try Sidecar first.
 
 WiredDisplay is worth a look when you want to:
 
-- connect an iPad that uses a different Apple Account;
-- stay on the cable, and have the app never switch to Wi‑Fi by itself;
+- enjoy a beautiful picture that keeps up with your hands. Over the USB‑C cable, the Mac
+  draws at your iPad's own resolution, pixel for pixel at the default size. The goal is
+  to feel like a screen plugged straight into your Mac;[^native]
+- approve with a fingerprint or a glance when your Mac has no Touch ID, such as a Mac
+  mini without a Magic Keyboard with Touch ID. Your iPad's Touch ID or Face ID can
+  unlock the Mac and answer admin prompts and `sudo`;[^bio]
+- choose how you connect: stay on the cable, and the app never switches to Wi‑Fi by
+  itself, or go wireless on your local network after pairing once by cable;
 - use the iPad's camera or microphone on the Mac;
 - use the iPad as the only screen of a Mac mini;
+- connect an iPad that uses a different Apple Account;
 - choose the picture quality yourself, or read the source code.
+
+[^native]: Video is compressed to travel over the cable, so it is not identical to a
+    monitor's signal. The delay of the whole picture has not been measured yet.
 
 | | WiredDisplay | Apple Sidecar | Luna Display | Duet Display |
 |---|---|---|---|---|

@@ -4422,3 +4422,15 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Request (owner):** say that Pro bitrate works best with a 10 Gb/s USB-C or Thunderbolt cable.
 
 **Change:** `docs/COMPATIBILITY.md`, `README.md` and the guide (EN and ID) recommend that cable. `docs/COMPATIBILITY.md` also gives the minimum of 5 Gb/s from `EncoderRateLimits.isUSBSuperSpeed`, and says that the iPad's port limits the speed too.
+
+## CHANGE ID: P1-269 — The iPad Pro report above 110 fps used a MacBook Pro (M5)
+
+**Owner:** the Mac in the P1-267 report is a MacBook Pro (M5).
+
+**Change:** `docs/COMPATIBILITY.md`, `docs/FEATURES.md` and `docs/product-facts.json` name it. The iPad Pro model, exact version, connection and preset are still not recorded.
+
+## CHANGE ID: P1-270 — README: picture, Touch ID / Face ID and wireless as reasons to choose WiredDisplay
+
+**Request (owner):** add the picture quality and low latency over USB-C, the iPad's Touch ID or Face ID for a Mac without biometrics, and the choice to go wireless.
+
+**Change:** three points in "Do you need it if you have Sidecar?". The near-native feel is written as the goal, with a footnote that the video is compressed and that the delay of the whole picture is not measured.

@@ -35,7 +35,7 @@ The developer has not reproduced these.
 | Mac | iPad | Version | Result |
 |---|---|---|---|
 | Mac mini (M1), macOS 26.0.1 | iPad (10th generation) | 0.3.3, 0.4.0 | Smooth on 0.3.3, lag on 0.4.0 ([issue 1](https://github.com/sibawono/WiredDisplay/issues/1)). A fix shipped in 0.5.1. The reporter has not confirmed it yet. |
-| Not recorded | iPad Pro, 120 Hz | Latest build when reported, December 2026 | Holds above 110 fps. An earlier report gave 100 to 110 fps, after the 0.5.14 changes. |
+| MacBook Pro (M5) | iPad Pro, 120 Hz | Latest build when reported, December 2026 | Holds above 110 fps. An earlier report gave 100 to 110 fps, after the 0.5.14 changes. |
 | MacBook Pro, model not recorded | Not recorded | Before 0.5.17 | In use. Mac speaker playback was silent; 0.5.17 includes a fix. |
 
 **Add yours:** [send a compatibility report](https://github.com/sibawono/WiredDisplay/issues/new?template=compatibility_report.yml).
