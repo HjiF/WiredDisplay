@@ -50,6 +50,19 @@ The full list, for people who want the details. The [README](../README.md) has t
   install, Microphone permission check, and 1-click **Switch to iPad Speaker**).
   When the driver is installed or updated, audio reconnects automatically.
   **Both Speakers** plays on the Mac and the iPad together, in sync.
+- **Sound that matches where your iPad sits.** With **Both Speakers** on, show
+  where the iPad is on the **Mini Desk Map** in **Settings › Audio**, and
+  **Acoustic Placement** shapes the sound for that spot:
+  - **Left** or **Right**: each device leads the channel on its own side, so the
+    stereo image spreads across your desk.
+  - **Above**: the iPad plays a wide stereo image while the Mac below it fills in
+    the lower tones, tuned to your Mac's own speaker.
+  - **Standard**: both devices play the same stereo sound.
+
+  You choose the position yourself; the iPad does not detect it. If you move the
+  iPad, pick the new spot and the sound changes while it plays. **Test** plays a
+  chime on the left, centre and right so you can check it by ear. While the iPad
+  microphone is in use, the Mac speaker pauses to prevent echo.
 - **iPad camera as a Mac webcam.** The front camera, with Center Stage where
   the iPad supports it, appears natively in video-call apps as **WiredDisplay
   Camera** through the app's own macOS camera extension (`CMIOExtension`), with

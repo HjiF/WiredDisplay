@@ -4400,3 +4400,11 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Verified:** 13 script tests; the checker reports 0 errors and 0 warnings online. No app code changed, so `swift test` was not run.
 
 **Not done:** the form uses a `compatibility` label that does not exist on GitHub yet.
+
+## CHANGE ID: P1-266 — FEATURES.md describes Acoustic Placement
+
+**Request (owner):** add the audio placement feature (P1-243), where the sound follows the iPad's position, to `docs/FEATURES.md`.
+
+**Change:** a new entry after "Audio both ways" explains Left, Right, Above and Standard, and says that the user picks the position on the Mini Desk Map.
+
+**Verified:** wording checked against `Shared/HostCore/AcousticStage.swift` and P1-243; `scripts/check-product-facts.py` passes.
