@@ -110,6 +110,7 @@ If both devices use the same Apple Account and you just need a second screen, tr
 
 ## Guides
 
+- [Use an iPad as a second monitor for your Mac](https://wireddisplay.bawono.pro/guides/ipad-as-second-monitor-mac/)
 - [Use an iPad as your Mac mini’s only display](https://wireddisplay.bawono.pro/guides/ipad-only-display-mac-mini/)
 - [Use an iPad as a webcam and speakers for your Mac](https://wireddisplay.bawono.pro/guides/ipad-webcam-speakers-mac/)
 - [Connect a work Mac and a personal iPad with different Apple Accounts](https://wireddisplay.bawono.pro/guides/sidecar-different-apple-account/)

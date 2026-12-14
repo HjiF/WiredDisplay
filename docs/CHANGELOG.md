@@ -4578,3 +4578,9 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** a short "Guides" section between "Already using Sidecar?" and "What has been tested" links to five guides and the article index. Before this, the README linked only to the homepage and its comparison table. GitHub marks these links `nofollow`, so the purpose is to help readers, not to raise search rankings.
 
 **Verified:** every website link in the README answers 200, and `scripts/check-product-facts.py` passes.
+
+## CHANGE ID: P1-285 — README: link to the second monitor guide
+
+**Change:** the "Guides" section now starts with the website's general guide to using an iPad as a second monitor. It was published after P1-284.
+
+**Verified:** the link answers 200, and `scripts/check-product-facts.py` passes.
