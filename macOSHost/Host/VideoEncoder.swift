@@ -421,7 +421,7 @@ final class VideoEncoder: @unchecked Sendable {
                 self.dropReplayScheduled = false
                 guard !self.invalidated.withLock({ $0 }),
                       self.frameGeneration == generation, !self.submitting, self.inFlightGPU == 0 else { return nil }
-                return self.takeJob()
+                return self.takeJob(isReplay: true)
             }
             if let job {
                 self.schedule(job, presentationTime: CMClockGetTime(CMClockGetHostTimeClock()))
@@ -438,7 +438,7 @@ final class VideoEncoder: @unchecked Sendable {
             guard let self else { return }
             let job: Job? = self.stateLock.withLock {
                 guard self.frameGeneration == generation, self.pendingKeyframe else { return nil }
-                return self.takeJob()
+                return self.takeJob(isReplay: true)
             }
             guard let job else { return } // a new frame already carried the keyframe
             self.schedule(job, presentationTime: CMClockGetTime(CMClockGetHostTimeClock()))
@@ -546,11 +546,14 @@ final class VideoEncoder: @unchecked Sendable {
     }
 
     /// Call with `stateLock` held. Lock order: stateLock, then outputLock.
-    private func takeJob() -> Job? {
+    /// Non-live replays (idle refinement, drop replay, keyframe re-encode) pass
+    /// `isReplay: true` so their stale `lastCaptureTime` does not pollute live
+    /// `capture->sendQueue` latency logs.
+    private func takeJob(isReplay: Bool = false) -> Job? {
         guard let source = lastSource else { return nil }
         let force = pendingKeyframe
         pendingKeyframe = false
-        return Job(captureTime: lastCaptureTime, source: source, lane: stillActive ? still! : motion, force: force,
+        return Job(captureTime: isReplay ? .invalid : lastCaptureTime, source: source, lane: stillActive ? still! : motion, force: force,
                    epoch: outputLock.withLock { epoch })
     }
 
@@ -904,7 +907,7 @@ final class VideoEncoder: @unchecked Sendable {
                 let remaining = self.activityRemaining(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
                 if remaining > 0, self.still != nil { return .wait(Double(remaining) / 1e9 + 0.02) }
                 if self.still != nil, !self.stillActive { self.switchLane(toStill: true) }
-                return self.takeJob().map { .submit($0) } ?? .none
+                return self.takeJob(isReplay: true).map { .submit($0) } ?? .none
             }
             let job: Job
             switch next {

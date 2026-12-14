@@ -538,6 +538,7 @@ final class ClientSession: @unchecked Sendable {
             }
         }
         activeIsUSB = isUSB
+        speakerSink.configure(isUSB ? .wired : .wifi)
         let label = isUSB ? "USB-C" : "Wi-Fi"
         ClientLog.write("incoming \(label) connection from the Mac")
         ui { $0.activeTransport = label }

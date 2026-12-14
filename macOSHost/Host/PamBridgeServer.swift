@@ -363,13 +363,13 @@ final class PamBridgeServer: @unchecked Sendable {
         let session = LockscreenSession(requestID: reqID, service: service, username: username, reason: reason,
                                         nonce: nonce, wakeWriteFD: wakeWriteFD)
         var auditResult = "host-stopped"
-        Log.info("pam: \(service) session #\(reqID) started for \(username)")
+        Log.info("pam: \(service) session #\(reqID) started for \(username) (\(reason))")
         onLockscreenStart?(session)
         defer {
             session.closeWakeWriteFD()
             Darwin.close(wakeReadFD)
             onLockscreenEnd?(reqID)
-            Log.info("AUDIT auth: service=\(service) user=\(username) result=\(auditResult)")
+            Log.info("AUDIT auth: service=\(service) user=\(username) reason=\"\(reason)\" result=\(auditResult)")
             Log.info("pam: \(service) session #\(reqID) ended")
         }
 

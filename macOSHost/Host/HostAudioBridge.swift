@@ -19,9 +19,8 @@ final class HostAudioBridge: @unchecked Sendable {
     private var microphoneProc: AudioDeviceIOProcID?
     private var microphoneScratch: MicRenderScratch?
     private let micRunningFlag = OSAllocatedUnfairLock(initialState: false)
-    // 30 ms target / 100 ms cap: the iPad now sends a packet every IO cycle.
-    private let microphoneBuffer = AudioJitterBuffer(channels: Int(SessionConstants.microphoneChannels),
-                                                     targetFrames: 1440, maxFrames: 4800)
+    // Wired: 30 ms target / 100 ms cap; Wi-Fi: 60 ms target / 240 ms cap.
+    private let microphoneBuffer: AudioJitterBuffer
     private let send: @Sendable (AudioPacket) -> Void
     /// Diagnostics: packets each way, logged periodically.
     private let counters = OSAllocatedUnfairLock(initialState: (sent: 0, received: 0, receivedFrames: 0))
@@ -64,8 +63,12 @@ final class HostAudioBridge: @unchecked Sendable {
     init(macSpeaker: @escaping @Sendable () -> AudioDeviceID? = { nil },
          localMirrorEnabled: Bool = false, localMirrorDelayMs: Double = 45, localMirrorGain: Float = 1.0,
          localMirrorPlacement: SpeakerPlacement = .standard,
+         isWiFi: Bool = false,
          workQueue: DispatchQueue? = nil,
          send: @escaping @Sendable (AudioPacket) -> Void) {
+        self.microphoneBuffer = AudioJitterBuffer(
+            channels: Int(SessionConstants.microphoneChannels),
+            profile: isWiFi ? .wifi : .wired)
         self.workQueue = workQueue
         self.macSpeakerProvider = macSpeaker
         self.localMirrorEnabled = localMirrorEnabled

@@ -324,6 +324,18 @@ final class HostFleet: @unchecked Sendable {
         let controller = HostController(options: options, deviceSerial: serial, audioRouter: audioRouter,
                                         cameraBridge: cameraBridge,
                                         confirmPairing: confirmPairing) { _ in }
+        if serial == nil {
+            controller.claimedUSBSerials = { [weak self] in
+                guard let self else { return [] }
+                return Set(self.controllers.compactMap(\.deviceSerial))
+            }
+            controller.activePeerFingerprints = { [weak self, weak controller] in
+                guard let self else { return [] }
+                return Set(self.controllers.compactMap { other in
+                    other === controller ? nil : other.activePeerFingerprint
+                })
+            }
+        }
         controller.onCameraStateChange = { [weak self] in self?.changed() }
         controller.onFileTransferEvent = { [weak self] title, detail, progress, url in
             guard let self else { return }
@@ -370,9 +382,13 @@ final class HostFleet: @unchecked Sendable {
             guard let self else { return }
             self.handleRemoteUnlock(from: requester)
         }
-        controller.onSessionEnded = { [weak self] _ in
+        controller.onSessionEnded = { [weak self] endedController in
             guard let self else { return }
             self.updateClipboardPeerCount()
+            if endedController.deviceSerial != nil {
+                // Wake the unbound controller right away so USB-C -> Wi-Fi fallback on unplug is immediate.
+                self.controllers.first { $0.deviceSerial == nil }?.wakeRunLoop()
+            }
             guard let session = self.activeLockscreen.withLock({ $0 }),
                   session.service == "admin" || session.service == "lockscreen" else { return }
             let allowWiFi = self.pamAllowWiFi
@@ -529,9 +545,16 @@ final class HostFleet: @unchecked Sendable {
         controllers.forEach { $0.updateBothSpeakers() }
     }
     func setBothSpeakersDelayMs(_ delayMs: Double) {
-        let clamped = min(max(delayMs, 0), HostController.maxBothSpeakersDelayMs)
-        UserDefaults.standard.set(clamped, forKey: HostController.bothSpeakersDelayMsKey)
+        let clamped = BothSpeakersDelayPolicy.clamp(delayMs)
+        let defaults = UserDefaults.standard
+        // Run one-time legacy migration before writing so the other transport keeps its migrated value.
+        _ = HostController.bothSpeakersDelayMs(isWiFi: false)
+        let isWiFi = focus?.status.activeTransport == .wifi
+        let key = isWiFi ? HostController.bothSpeakersDelayMsWiFiKey : HostController.bothSpeakersDelayMsUSBKey
+        defaults.set(clamped, forKey: key)
+        defaults.set(true, forKey: HostController.bothSpeakersDelayMigratedKey)
         controllers.forEach { $0.updateBothSpeakers() }
+        changed()
     }
     func setBothSpeakersBalance(_ balance: Double) {
         let clamped = min(max(balance, 0), HostController.maxBothSpeakersBalance)

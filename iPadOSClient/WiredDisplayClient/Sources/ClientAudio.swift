@@ -12,10 +12,10 @@ import WDSession
 /// render blocks, which only touch the buffer, a converter and `onMicrophone`.
 @MainActor
 final class ClientAudio {
-    // 30 ms target / 100 ms cap: the Mac now sends one packet per ~5 ms IO
-    // cycle (step 2; was 100 ms chunks needing a 100 ms target).
+    // Starts in the low-latency wired profile (30 ms / 100 ms); ClientSession
+    // switches it to `.wifi` (60 ms / 240 ms) when accepting a Wi-Fi connection.
     let speakerBuffer = AudioJitterBuffer(channels: Int(SessionConstants.speakerChannels),
-                                          targetFrames: 1440, maxFrames: 4800)
+                                          profile: .wired)
     private(set) var speakerOn = false
     private(set) var microphoneOn = false
     private var engine: AVAudioEngine?
@@ -74,6 +74,7 @@ final class ClientAudio {
                     ClientLog.write("audio configuration change: engine still running, ignored")
                     return
                 }
+                self.speakerBuffer.setAccepting(false)
                 let now = Date()
                 self.recentRestarts = self.recentRestarts.filter { now.timeIntervalSince($0) < 30 } + [now]
                 guard self.recentRestarts.count <= 8 else {
@@ -147,6 +148,7 @@ final class ClientAudio {
             }
             engine.prepare()
             try engine.start()
+            if speaker { speakerBuffer.setAccepting(true) }
             self.engine = engine
             formatRetries = 0
             ClientLog.write("audio started (speaker \(speaker), microphone \(microphone)), session " +
@@ -172,6 +174,7 @@ final class ClientAudio {
                 do {
                     engine.prepare()
                     try engine.start()
+                    if self.speakerOn { self.speakerBuffer.setAccepting(true) }
                     ClientLog.write("audio engine resumed after configuration change (attempt \(attempt)), " +
                                     "input \(engine.inputNode.outputFormat(forBus: 0))")
                 } catch where attempt < 4 {
@@ -198,6 +201,7 @@ final class ClientAudio {
     }
 
     private func teardown() {
+        speakerBuffer.setAccepting(false)
         if let engine {
             engine.stop()
             self.engine = nil

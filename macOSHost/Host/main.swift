@@ -442,7 +442,7 @@ final class StatusMenu: NSObject {
         s.displayP3 = controller.displayP3
         s.autoSwitchMicrophone = controller.audioRouter.usesHeadsetMicrophone
         s.bothSpeakers = HostController.bothSpeakers
-        s.bothSpeakersDelayMs = HostController.bothSpeakersDelayMs
+        s.bothSpeakersDelayMs = HostController.bothSpeakersDelayMs(isWiFi: status.activeTransport == .wifi)
         s.bothSpeakersBalance = HostController.bothSpeakersBalance
         s.bothSpeakersPlacement = HostController.bothSpeakersPlacement
         s.paired = controller.trust.peers.map { .init(name: $0.name, model: $0.model, key: String($0.fingerprint.prefix(8))) }

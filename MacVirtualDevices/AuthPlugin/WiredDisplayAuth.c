@@ -286,6 +286,86 @@ static int hint_is(WDMechanism *m, const char *key, const char *text) {
            (val->length == len || ((const char *)val->data)[len] == '\0');
 }
 
+/// Reads a 4-byte or 8-byte unsigned integer hint from authd.
+static int hint_u32(WDMechanism *m, const char *key, uint32_t *out) {
+    const AuthorizationCallbacks *cb = m->plugin->callbacks;
+    const AuthorizationValue *val = NULL;
+    OSStatus st = cb->GetHintValue(m->engine, key, &val);
+    if ((st != errAuthorizationSuccess || !val || !val->data) && cb->version >= 2 && cb->GetImmutableHintValue) {
+        st = cb->GetImmutableHintValue(m->engine, key, &val);
+    }
+    if (st != errAuthorizationSuccess || !val || !val->data) return 0;
+    if (val->length == 4) {
+        uint32_t v = 0;
+        memcpy(&v, val->data, sizeof(v));
+        *out = v;
+        return 1;
+    }
+    if (val->length == 8) {
+        uint64_t v = 0;
+        memcpy(&v, val->data, sizeof(v));
+        if (v > UINT32_MAX) return 0;
+        *out = (uint32_t)v;
+        return 1;
+    }
+    return 0;
+}
+
+/// Copies a printable ASCII text hint into `out` (NUL-terminated). Returns 1 when non-empty.
+static int hint_text(WDMechanism *m, const char *key, char *out, size_t out_size) {
+    if (!out || out_size < 2) return 0;
+    out[0] = '\0';
+    const AuthorizationCallbacks *cb = m->plugin->callbacks;
+    const AuthorizationValue *val = NULL;
+    OSStatus st = cb->GetHintValue(m->engine, key, &val);
+    if ((st != errAuthorizationSuccess || !val || !val->data) && cb->version >= 2 && cb->GetImmutableHintValue) {
+        st = cb->GetImmutableHintValue(m->engine, key, &val);
+    }
+    if (st != errAuthorizationSuccess || !val || !val->data || val->length == 0) return 0;
+    const char *src = (const char *)val->data;
+    size_t len = val->length;
+    while (len > 0 && src[len - 1] == '\0') len--;
+    if (len == 0) return 0;
+    if (len >= out_size) len = out_size - 1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20 || c > 0x7e) return 0;
+    }
+    memcpy(out, src, len);
+    out[len] = '\0';
+    return 1;
+}
+
+/// Builds a concise, human-readable admin prompt reason including the requesting app and right
+/// from authd hints (e.g. "Installer: system.install.software (user)") instead of a generic label.
+static void format_admin_reason(WDMechanism *m, const char *username, char *out, size_t out_size) {
+    char client_path[256] = {0};
+    char right[96] = {0};
+    char app_name[64] = {0};
+
+    if (hint_text(m, "client-path", client_path, sizeof(client_path))) {
+        const char *slash = strrchr(client_path, '/');
+        const char *base = slash ? slash + 1 : client_path;
+        strlcpy(app_name, base, sizeof(app_name));
+        size_t alen = strlen(app_name);
+        if (alen > 4 && strcmp(app_name + alen - 4, ".app") == 0) {
+            app_name[alen - 4] = '\0';
+        } else if (alen > 6 && strcmp(app_name + alen - 6, ".appex") == 0) {
+            app_name[alen - 6] = '\0';
+        }
+    }
+    int has_right = hint_text(m, "authorize-right", right, sizeof(right));
+    if (app_name[0] != '\0' && has_right) {
+        snprintf(out, out_size, "%s: %s (%s)", app_name, right, username);
+    } else if (app_name[0] != '\0') {
+        snprintf(out, out_size, "%s: Admin Action (%s)", app_name, username);
+    } else if (has_right) {
+        snprintf(out, out_size, "Authorize %s (%s)", right, username);
+    } else {
+        snprintf(out, out_size, "Authorize Admin Action (%s)", username);
+    }
+}
+
 /// Give up so the next rule in `k-of-n: 1` (Apple's `use-login-window-ui` on Lock Screen, or
 /// Apple's original admin rule) decides immediately. `authd` evaluates `k-of-n: 1` rules in order,
 /// so sleeping without calling SetResult(Deny) would deadlock loginwindow or the admin dialog.
@@ -332,8 +412,9 @@ static void *unlock_worker(void *arg) {
     gid_t gid = 0;
     uint8_t pubkey[WD_PUBKEY_LEN];
 
+    long long flags = -1;
     if (m->is_admin) {
-        long long flags = probe_hints(m);
+        flags = probe_hints(m);
         // Without ExtendRights authd cannot grant anything, so do not ask the iPad (Software
         // Update's background checks use flags 4). InteractionAllowed is no test for this:
         // System Settings leaves it out (flags 2) on a real click, and shows its own
@@ -377,6 +458,19 @@ static void *unlock_worker(void *arg) {
         return NULL;
     }
 
+    // Reject non-interactive background system daemons (e.g. SoftwareUpdateNotificationManager
+    // running as _softwareupdate uid 200 with flags=6 ExtendRights|PartialRights and no
+    // InteractionAllowed). User-initiated System Settings requests run as the console UID,
+    // and interactive admin dialogs set kAuthorizationFlagInteractionAllowed.
+    if (m->is_admin && flags >= 0 && (flags & kAuthorizationFlagInteractionAllowed) == 0) {
+        uint32_t client_uid = 0;
+        if (hint_u32(m, "client-uid", &client_uid) && (uid_t)client_uid != uid) {
+            decline_mechanism(m, "non-interactive background daemon (client-uid != console user)");
+            mech_release(m);
+            return NULL;
+        }
+    }
+
     // Hard timeout for BOTH admin and lockscreen so authd can never hang indefinitely.
     atomic_fetch_add(&m->refcount, 1);
     pthread_t th;
@@ -393,7 +487,11 @@ static void *unlock_worker(void *arg) {
     size_t svc_len = strlen(service);
     size_t usr_len = strlen(username);
     char reason[128];
-    snprintf(reason, sizeof(reason), m->is_admin ? "Authorize Admin Action (%s)" : "Unlock Mac (%s)", username);
+    if (m->is_admin) {
+        format_admin_reason(m, username, reason, sizeof(reason));
+    } else {
+        snprintf(reason, sizeof(reason), "Unlock Mac (%s)", username);
+    }
     size_t rsn_len = strlen(reason);
 
     while (!atomic_load(&m->deactivating)) {

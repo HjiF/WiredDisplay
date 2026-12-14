@@ -177,6 +177,15 @@ final class HostController: @unchecked Sendable {
     /// The USB serial currently served by this controller (non-nil while on a USB session).
     private let activeUSBSerialLock = OSAllocatedUnfairLock<String?>(initialState: nil)
     var activeUSBSerial: String? { activeUSBSerialLock.withLock { $0 } }
+    /// Authenticated peer fingerprint of the currently live session (used by unbound Wi-Fi/Auto
+    /// controller to skip dialing an iPad already served over USB-C by another controller, R-007).
+    private let activePeerFingerprintLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    var activePeerFingerprint: String? { activePeerFingerprintLock.withLock { $0 } }
+    /// Fleet callbacks for an unbound controller (`deviceSerial == nil`) so it skips USB serials
+    /// and Bonjour Wi-Fi peers already owned by another controller.
+    var claimedUSBSerials: (@Sendable () -> Set<String>)?
+    var activePeerFingerprints: (@Sendable () -> Set<String>)?
+    func wakeRunLoop() { runLoopWake.signal() }
     /// Connected iPad's Secure Enclave P-256 public key (65 bytes X9.63), if enrolled for PAM.
     private let biometricKeyLock = OSAllocatedUnfairLock<[UInt8]?>(initialState: nil)
     /// Transport kind of the currently trusted session, or nil when no trusted session is live.
@@ -894,16 +903,31 @@ final class HostController: @unchecked Sendable {
 
     static let bothSpeakersKey = "bothSpeakers"
     static let bothSpeakersDelayMsKey = "bothSpeakersDelayMs"
+    static let bothSpeakersDelayMsUSBKey = "bothSpeakersDelayMsUSB"
+    static let bothSpeakersDelayMsWiFiKey = "bothSpeakersDelayMsWiFi"
+    static let bothSpeakersDelayMigratedKey = "bothSpeakersDelayMigratedV1"
     static let bothSpeakersBalanceKey = "bothSpeakersBalance"
     static let defaultBothSpeakersDelayMs: Double = 45
-    static let maxBothSpeakersDelayMs: Double = 120
+    static let maxBothSpeakersDelayMs: Double = BothSpeakersDelayPolicy.maxDelayMs
     static let defaultBothSpeakersBalance: Double = 1.0
     static let maxBothSpeakersBalance: Double = 1.5
     static var bothSpeakers: Bool { UserDefaults.standard.bool(forKey: bothSpeakersKey) }
-    static var bothSpeakersDelayMs: Double {
-        let value = UserDefaults.standard.object(forKey: bothSpeakersDelayMsKey) as? Double ?? defaultBothSpeakersDelayMs
-        return min(max(value, 0), maxBothSpeakersDelayMs)
+    static func bothSpeakersDelayMs(isWiFi: Bool) -> Double {
+        let defaults = UserDefaults.standard
+        let resolved = BothSpeakersDelayPolicy.resolve(
+            usbStored: defaults.object(forKey: bothSpeakersDelayMsUSBKey) as? Double,
+            wifiStored: defaults.object(forKey: bothSpeakersDelayMsWiFiKey) as? Double,
+            legacyStored: defaults.object(forKey: bothSpeakersDelayMsKey) as? Double,
+            migrated: defaults.bool(forKey: bothSpeakersDelayMigratedKey)
+        )
+        if resolved.migratedFromLegacy {
+            defaults.set(resolved.usbMs, forKey: bothSpeakersDelayMsUSBKey)
+            defaults.set(resolved.wifiMs, forKey: bothSpeakersDelayMsWiFiKey)
+            defaults.set(true, forKey: bothSpeakersDelayMigratedKey)
+        }
+        return isWiFi ? resolved.wifiMs : resolved.usbMs
     }
+    static var bothSpeakersDelayMs: Double { bothSpeakersDelayMs(isWiFi: false) }
     static var bothSpeakersBalance: Double {
         let value = UserDefaults.standard.object(forKey: bothSpeakersBalanceKey) as? Double ?? defaultBothSpeakersBalance
         return min(max(value, 0), maxBothSpeakersBalance)
@@ -915,10 +939,11 @@ final class HostController: @unchecked Sendable {
         return placement
     }
 
-    /// Updates the local Mac speaker mirror to match UserDefaults.
+    /// Updates the local Mac speaker mirror to match UserDefaults for this controller's active transport.
     func updateBothSpeakers() {
         let enabled = Self.bothSpeakers
-        let delayMs = Self.bothSpeakersDelayMs
+        let isWiFi = status.activeTransport == .wifi
+        let delayMs = Self.bothSpeakersDelayMs(isWiFi: isWiFi)
         let gain = Float(Self.bothSpeakersBalance)
         let placement = Self.bothSpeakersPlacement
         queue.async { [self] in
@@ -1330,45 +1355,57 @@ final class HostController: @unchecked Sendable {
             }
 
             // Local Wi-Fi fallback or Wi-Fi-only mode (unbound controller only).
-            if !sessionRan, allowsWiFiHere, var peers = bonjour?.peers, !peers.isEmpty {
-                onState(.connecting)
-                let discoveryStarted = ProcessInfo.processInfo.systemUptime
-                func candidates() -> [WiFiConnectionPriority.Candidate] {
-                    peers.map { .init(id: $0.id, hasDirectLink: $0.directInterface != nil) }
-                }
-                var newUSBAppeared = false
-                while WiFiConnectionPriority.shouldWaitForDirect(candidates(),
-                          elapsed: ProcessInfo.processInfo.systemUptime - discoveryStarted),
-                      !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode {
-                    if mode.allowsUSB,
-                       pollWiredDevicesOnce().contains(where: { !seenWiredSerials.contains($0.serialNumber) }) {
-                        newUSBAppeared = true
-                        break
+            if !sessionRan, allowsWiFiHere {
+                let activeFingerprints = activePeerFingerprints?() ?? []
+                var peers = DeviceClaimFilter.filterWiFiPeers(
+                    bonjour?.peers ?? [],
+                    fingerprintPrefix: \.fingerprintPrefix,
+                    activePeerFingerprints: activeFingerprints
+                )
+                if !peers.isEmpty {
+                    onState(.connecting)
+                    let discoveryStarted = ProcessInfo.processInfo.systemUptime
+                    func candidates() -> [WiFiConnectionPriority.Candidate] {
+                        peers.map { .init(id: $0.id, hasDirectLink: $0.directInterface != nil) }
                     }
-                    _ = runLoopWake.wait(timeout: .now() + 0.1)
-                    peers = bonjour?.peers ?? []
-                }
-                guard !newUSBAppeared, !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { continue }
-                for peer in peers {
-                    Log.info("Bonjour: \(peer.name) \(peer.directInterface.map { "on the direct link \($0.name)" } ?? "only through the router")")
-                }
-                let attempts = WiFiConnectionPriority.attempts(for: candidates())
-                for attempt in attempts {
-                    guard !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { break }
-                    guard let peer = peers.first(where: { $0.id == attempt.peerID }) else { continue }
-                    let direct = attempt.direct ? peer.directInterface : nil
-                    if attempt.direct && direct == nil { continue }
-                    do {
-                        try runWiFiSession(peer, via: direct)
-                        if attempt.direct { lastDirectWiFiFailure.withLock { $0 = -.infinity } }
-                        sessionRan = true
-                        onState(.backingOff("Wi-Fi session ended"))
-                        break
-                    } catch {
-                        if attempt.direct {
-                            lastDirectWiFiFailure.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+                    var newUSBAppeared = false
+                    while WiFiConnectionPriority.shouldWaitForDirect(candidates(),
+                              elapsed: ProcessInfo.processInfo.systemUptime - discoveryStarted),
+                          !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode {
+                        if mode.allowsUSB,
+                           pollWiredDevicesOnce().contains(where: { !seenWiredSerials.contains($0.serialNumber) }) {
+                            newUSBAppeared = true
+                            break
                         }
-                        Log.warn("\(attempt.direct ? "direct Wi-Fi" : "Wi-Fi fallback") to \(peer.name) ended: \(error)")
+                        _ = runLoopWake.wait(timeout: .now() + 0.1)
+                        peers = DeviceClaimFilter.filterWiFiPeers(
+                            bonjour?.peers ?? [],
+                            fingerprintPrefix: \.fingerprintPrefix,
+                            activePeerFingerprints: activePeerFingerprints?() ?? []
+                        )
+                    }
+                    guard !newUSBAppeared, !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { continue }
+                    for peer in peers {
+                        Log.info("Bonjour: \(peer.name) \(peer.directInterface.map { "on the direct link \($0.name)" } ?? "only through the router")")
+                    }
+                    let attempts = WiFiConnectionPriority.attempts(for: candidates())
+                    for attempt in attempts {
+                        guard !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { break }
+                        guard let peer = peers.first(where: { $0.id == attempt.peerID }) else { continue }
+                        let direct = attempt.direct ? peer.directInterface : nil
+                        if attempt.direct && direct == nil { continue }
+                        do {
+                            try runWiFiSession(peer, via: direct)
+                            if attempt.direct { lastDirectWiFiFailure.withLock { $0 = -.infinity } }
+                            sessionRan = true
+                            onState(.backingOff("Wi-Fi session ended"))
+                            break
+                        } catch {
+                            if attempt.direct {
+                                lastDirectWiFiFailure.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+                            }
+                            Log.warn("\(attempt.direct ? "direct Wi-Fi" : "Wi-Fi fallback") to \(peer.name) ended: \(error)")
+                        }
                     }
                 }
             }
@@ -1398,29 +1435,21 @@ final class HostController: @unchecked Sendable {
         guard let connection = try? UsbmuxConnection(),
               let devices = try? connection.listDevices() else { return [] }
         let wired = UsbmuxDevice.wiredOnly(devices)
-        if let serial = deviceSerial {
-            return wired.filter { $0.serialNumber == serial }
-        }
-        return wired
+        let claimed = deviceSerial == nil ? (claimedUSBSerials?() ?? []) : []
+        return DeviceClaimFilter.filterUSB(wired, serial: \.serialNumber, boundSerial: deviceSerial, claimedByOthers: claimed)
     }
 
     private func pollAoaDevicesOnce() -> [AoaDevice] {
         let all = AoaClient.listDevices()
-        if let serial = deviceSerial {
-            guard let rawSerial = AoaClient.stripPrefix(serial) else { return [] }
-            return all.filter { $0.serial == rawSerial }
-        }
-        return all
+        let claimed = deviceSerial == nil ? (claimedUSBSerials?() ?? []) : []
+        return DeviceClaimFilter.filterUSB(all, serial: \.fleetSerial, boundSerial: deviceSerial, claimedByOthers: claimed)
     }
 
     private func pollAdbDevicesOnce() -> [AdbDevice] {
         guard let devices = try? AdbClient.listDevices() else { return [] }
         let wired = AdbDevice.wiredOnly(devices)
-        if let serial = deviceSerial {
-            guard let rawSerial = AdbClient.stripPrefix(serial) else { return [] }
-            return wired.filter { $0.serial == rawSerial }
-        }
-        return wired
+        let claimed = deviceSerial == nil ? (claimedUSBSerials?() ?? []) : []
+        return DeviceClaimFilter.filterUSB(wired, serial: \.fleetSerial, boundSerial: deviceSerial, claimedByOthers: claimed)
     }
 
     /// Returns true only when a wired USB-C device (Apple or Android) has WiredDisplay listening on clientPort.
@@ -1762,9 +1791,10 @@ final class HostController: @unchecked Sendable {
         let audio = HostAudioBridge(
             macSpeaker: { [weak audioRouter] in audioRouter?.preferredMacSpeaker() },
             localMirrorEnabled: Self.bothSpeakers,
-            localMirrorDelayMs: Self.bothSpeakersDelayMs,
+            localMirrorDelayMs: Self.bothSpeakersDelayMs(isWiFi: socket.transportKind == .wifi),
             localMirrorGain: Float(Self.bothSpeakersBalance),
             localMirrorPlacement: Self.bothSpeakersPlacement,
+            isWiFi: socket.transportKind == .wifi,
             workQueue: audioQueue
         ) { [weak socket] packet in
             socket?.send(.speaker, payload: packet.encoded())
@@ -1855,6 +1885,7 @@ final class HostController: @unchecked Sendable {
                 if releaseCamera() { cameraBridge.stop() }
             }
             activeUSBSerialLock.withLock { $0 = nil }
+            activePeerFingerprintLock.withLock { $0 = nil }
             biometricKeyLock.withLock { $0 = nil }
             biometricTransportLock.withLock { $0 = nil }
             peerCapabilitiesLock.withLock { $0 = [] }
@@ -1889,6 +1920,7 @@ final class HostController: @unchecked Sendable {
             UserDefaults.standard.removeObject(forKey: Self.decodeLimitsKey)
         }
         peerLimits.withLock { $0 = PeerDecodeLimits(fingerprint: peer.fingerprint) }
+        activePeerFingerprintLock.withLock { $0 = peer.fingerprint }
         connectionCode.withLock { $0 = peer.pairingCode }
 
         let isWiFi = socket.transportKind == .wifi

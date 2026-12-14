@@ -38,6 +38,11 @@
   <img src="docs/images/demo.webp" width="760" alt="WiredDisplay on an iPad: the app connects to the Mac, shows the Mac desktop, then disconnects">
 </p>
 
+<p align="center">
+  <img src="docs/images/settings-audio.webp" width="640" alt="WiredDisplay Settings window (Audio): the iPad is dragged from the left of the Mac to above it, then to its right, and the description of the sound changes each time"><br>
+  Turn on <strong>Play on Mac Speakers Too</strong>, then show WiredDisplay where the iPad stands on your desk.
+</p>
+
 ## Install
 
 **Using an iPad as your only screen?** WiredDisplay starts after you log in. Your iPad won’t show the login window after a restart, FileVault unlock or Recovery. [Prepare a backup before disconnecting your monitor](docs/COMPATIBILITY.md#a-mac-with-no-monitor).

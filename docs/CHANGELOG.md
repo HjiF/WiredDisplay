@@ -4472,3 +4472,103 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 - **Audio:** Speaker 1,495,000 packets sent (30 underruns, 80,321 droppedFrames — concentrated around two `AVAudioSession` Playback ↔ PlayAndRecord mic toggles and one burst at 09:19; ~1 isolated underrun per 13 min in steady state). Mic 436,000 packets received (0 droppedFrames, 3 underruns).
 
 **Change:** closed the open 2-hour USB-C soak item in `docs/POWER_LOCK_WAKE.md` and `AGENTS.md`. Raw logs and telemetry saved locally in `docs/evidence/soak-2026-12-14/` (not published).
+
+## CHANGE ID: P1-275 — Soak-audit fixes: audio jitter gating on mic toggle, earlier drift-repeat, and replay telemetry hygiene
+
+**Files changed:** `Shared/Session/AudioJitterBuffer.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `macOSHost/Host/VideoEncoder.swift`, `Tests/Unit/WDSessionTests/SessionTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `AudioJitterBuffer`: added thread-safe `setAccepting(_:)` (default `true`) to pause and clear packet ingestion cleanly without inflating `droppedFrames` or `underruns`; raised the drift-repeat `low` threshold from `targetFrames / 2` (15 ms) to `(targetFrames * 2) / 3` (20 ms) for real audio buffers (`targetFrames >= 64`) so drift correction starts earlier before approaching underrun.
+- `ClientAudio`: pauses `speakerBuffer` ingestion in `teardown()` and when `AVAudioEngineConfigurationChange` stops the engine, and resumes it right after `engine.start()` succeeds in `apply()` and `resume()`. Prevents speaker buffer overflows and underrun bursts during `AVAudioSession` `Playback` ↔ `PlayAndRecord/VideoChat` transitions when toggling the iPad microphone.
+- `VideoEncoder`: `takeJob(isReplay: true)` marks non-live re-encodes (`dropReplay`, `requestKeyframe`, `scheduleRefinement`) with `.invalid` `captureTime` so stale capture timestamps (180 ms / 630 ms refinement delays) no longer pollute live `capture->sendQueue` latency logs.
+
+**Verified:** `swift build --product WiredDisplayHost`, `swift test` (0 failures, including new `testJitterBufferSetAcceptingPausesWithoutOverflowOrUnderrun`), and iPadOS `xcodebuild` (`WiredDisplayClient`, `BUILD SUCCEEDED`). Metal `nextDrawable` pacing was intentionally left unchanged pending a dedicated physical-device A/B test to avoid `setBackgrounded` deadlock, P1-172 reveal, or D-042 30 fps regressions.
+
+## CHANGE ID: P1-276 — Block non-interactive background daemon Touch ID prompts and show requesting app name
+
+**Files changed:** `MacVirtualDevices/AuthPlugin/WiredDisplayAuth.c`, `macOSHost/Host/PamBridgeServer.swift`, `docs/CHANGELOG.md`.
+
+**Problem:** `SoftwareUpdateNotificationManager.app` (running as `_softwareupdate`, `client-uid 200`) calls `authd` for `system.install.software` with `flags = 6` (`ExtendRights | PartialRights`, without `InteractionAllowed`). Because `WiredDisplayAuth` only checked for missing `ExtendRights` (`flags = 4`) and did not compare `client-uid` against the console user, those background checks popped up unexpected Touch ID prompts on the iPad with a generic `"Authorize Admin Action (<user>)"` subtitle.
+
+**Change:**
+- `WiredDisplayAuth.c`: declines immediately when `(flags & kAuthorizationFlagInteractionAllowed) == 0` and `client-uid != console_uid` (blocking background daemons such as `_softwareupdate` while preserving user-initiated System Settings requests and interactive admin dialogs).
+- `WiredDisplayAuth.c`: formats admin prompt reasons from `authd`'s `client-path` basename (stripping `.app`/`.appex`) and `authorize-right` (e.g. `"Installer: system.install.software (<user>)"`) so the iPad Touch ID sheet identifies the requesting Mac app.
+- `PamBridgeServer.swift`: includes `reason` in `pam: admin session #... started` and `AUDIT auth:` host logs.
+
+**Verified:** `scripts/build-pam-modules.sh` (0 `-Wall -Wextra` warnings, signed), `swift build --product WiredDisplayHost`, `swift test` (0 failures), and live installation via `sudo scripts/install-pam.sh --prebuilt build/pam`.
+
+## CHANGE ID: P1-277 — One shared board for all agents, with handover when a quota runs out
+
+**Why:** agents worked in separate worktrees and could not see each other's work, decisions or assumptions. Six CHANGELOG IDs had been used twice.
+
+**What changed:**
+- `AGENTS.md` points every agent to the shared board. The board is local and never published.
+- `scripts/next-change-id.sh` now reads every branch and worktree, and reserves the number when the board is installed. Without the board it still prints the next free number.
+
+**Verified:** 37 automated tests of the board and the script, run on Python 3.9.6. A takeover from Claude to Codex was rehearsed with uncommitted files. App code did not change, so `swift build` and `swift test` were not run.
+
+## CHANGE ID: P1-278 — 2-hour continuous Direct Wi-Fi (`awdl0`) soak test on v0.5.18 (PASS with 1 audio finding)
+
+**Run (2026-12-14, 122.7 min continuous, 12:34:06–14:36:47):** real second-monitor workload on v0.5.18 (build 34), iPad Air 13-inch (M2) unplugged on battery over peer-to-peer Direct Wi-Fi (`awdl0`), `3180×2384` px (`1590×1192` pt HiDPI) @ 60 Hz HEVC `4:2:0` 10-bit Display P3, with concurrent WiredDisplay Camera (`1920×1080` H.264 6 Mbps, 30 fps, Center Stage ON), iPad Speaker ON, and 7 macOS Lock Screen / Unlock cycles (including 5 Touch ID / Face ID approvals over encrypted Wi-Fi).
+
+**Results:**
+- **Stability & Lock Screen:** 0 disconnects/reconnects, 0 host WARN/ERROR lines (8,589 log lines), 0 host video frames dropped. All 7 Lock Screen / Unlock cycles and 5 Wi-Fi biometric unlocks (~0.9–1.2 s) completed without dropping `awdl0`; iOS camera interruptions (`reason=1`) during biometric prompts auto-recovered in ~1 s.
+- **Host resources & thermal (121 samples @ 60 s):** RSS 65.3 MB start → 76.4 MB median, 69.0 MB end (no leak); CPU 16.0% median (p95 19.0%, max 23.2%); threads steady at 19–20; log growth 9.05 KB/min; Mac thermal state `nominal` for 121/121 samples.
+- **iPad battery & thermal (unplugged):** 95% (`12:40`) → 65% (`13:42`) → 35% (`14:43`), linear **29.4%/hr** drain under full display + camera + audio + `awdl0` load (caveat: actual battery health / cycle count unknown). Subjective body temperature felt normal at 1h; zero thermal throttling in telemetry (`decode` p50 3.71 ms first 30 min → 3.66 ms last 30 min; `GPU` p50 2.62 ms → 2.68 ms).
+- **Display & ABR:** 257,040 frames encoded (1 replaced before encode on host; 3,636 / 1.41% replaced before shown on iPad); ABR median 56 Mbit/s / max 60 Mbit/s (min 30 Mbit/s, 130 live updates); control RTT p50 6.31 ms / p95 9.27 ms; Direct Wi-Fi `sent->enqueued` p50 0.70 ms / p95 1.30 ms (`offset spread` p95 27.30 ms, max 261.30 ms); iPad `enqueued->glass` p50 36.50 ms / p95 48.70 ms (`decode` 3.69 ms, `GPU` 2.65 ms, `submit->glass` 31.94 ms).
+- **Camera (concurrent 2h 02m):** 30 fps median; iPad `C0->C2` p50 12.65 ms / p95 13.57 ms; host `C5->C9` p50 1.67 ms / p95 2.00 ms.
+- **Audio finding:** Speaker (`1,440,000` packets) experienced `+1,070` underruns (~8.9/min) and `+2,367,492` droppedFrames (~0.68% of audio), matching owner-confirmed occasional small audible glitches. Caused by AWDL burst/pause jitter exceeding the USB-C-tuned 30 ms target / 100 ms cap jitter buffer (addressed in P1-279). Raw logs and telemetry saved locally in `docs/evidence/soak-2026-12-14-direct-wifi/` (not published).
+
+## CHANGE ID: P1-279 — Wi-Fi-aware audio jitter buffer profile (`AudioJitterBuffer.Profile`)
+
+**Files changed:** `Shared/Session/AudioJitterBuffer.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientSession.swift`, `macOSHost/Host/HostAudioBridge.swift`, `macOSHost/Host/HostController.swift`, `Tests/Unit/WDSessionTests/SessionTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `AudioJitterBuffer`: added `Profile` with `.wired` (`1440` target / `4800` max = 30 ms / 100 ms at 48 kHz, unchanged for USB-C) and `.wifi` (`2880` target / `11520` max = 60 ms / 240 ms at 48 kHz, absorbing AWDL channel-hop pauses and TCP bursts without underrun/overflow oscillation), plus thread-safe `configure(_:)` (no-op when unchanged) for switching profiles on transport connect.
+- `ClientSession` / `ClientAudio`: `speakerSink` starts in `.wired` and switches via `speakerSink.configure(isUSB ? .wired : .wifi)` when accepting each connection.
+- `HostAudioBridge` / `HostController`: passes `isWiFi: socket.transportKind == .wifi` so the Mac-side iPad microphone jitter buffer also uses `.wifi` headroom over Wi-Fi while staying at 30 ms over USB-C.
+
+**Verified:** `swift build --product WiredDisplayHost`, `swift test` (0 failures, including new `testJitterBufferWiFiProfileAbsorbsAWDLBurstWithoutUnderrunOrDrop`), and iPadOS `xcodebuild` (`WiredDisplayClient`, `BUILD SUCCEEDED`). Also verified on physical hardware (2026-12-14, Release builds on Mac + iPad Air 13-inch M2): 3-minute Direct Wi-Fi (`awdl0`) audio run logged `bufferedFrames` steady at `2592–2848` (60 ms target) with `+0` underruns, `0` droppedFrames, and `+0` driftCorrections (down from ~8.9 underruns/min and ~19.7k droppedFrames/min on v0.5.18); upgrading live to USB-C automatically restored `.wired` (`bufferedFrames` `1570` / ~32.7 ms) with `+0` underruns and `0` droppedFrames.
+
+## CHANGE ID: P1-280 — Worktree provisioning-profile resolution and bundle-ID overwrite guardrail
+
+**Files changed:** `scripts/build-host-app.sh`, `scripts/install-ipad-app.sh`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `scripts/build-host-app.sh` and `scripts/install-ipad-app.sh`: when `docs/evidence/profiles/` does not exist in a git worktree, automatically resolve it from the main checkout via `git rev-parse --git-common-dir` so worktree builds preserve the signed bundle ID (`app.wireddisplay.host`) and Camera System Extension.
+- `scripts/build-host-app.sh`: fail-closed before overwriting an existing installed `WiredDisplayHost.app` if its `CFBundleIdentifier` differs from the new build (unless `ALLOW_BUNDLE_ID_CHANGE=1`), preventing accidental macOS TCC (Screen Recording / Accessibility) and Keychain pairing resets.
+
+**Verified:** `bash -n` on both scripts; worktree build with no env vars auto-resolved `app.wireddisplay.host` (`Developer ID Application`); simulated missing-profile build (`HOST_PROFILE=/nonexistent`) was blocked with exit 1 before touching `/Applications/WiredDisplayHost.app`.
+
+## CHANGE ID: P1-281 — Stop unbound Auto/Wi-Fi controller from retrying cabled USB devices (R-007)
+
+**Files changed:** `Shared/HostCore/DeviceClaimFilter.swift` (new), `macOSHost/Host/HostController.swift`, `macOSHost/Host/HostFleet.swift`, `Tests/Unit/WDHostCoreTests/DeviceClaimFilterTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `DeviceClaimFilter`: added pure `filterUSB` and `filterWiFiPeers` helpers in `WDHostCore` so an unbound wireless/auto `HostController` (`deviceSerial == nil`) skips USB devices (usbmuxd, AOA, ADB) already claimed by a bound controller and skips Bonjour Wi-Fi peers whose `fingerprintPrefix` matches a peer already active on another controller.
+- `HostController` / `HostFleet`: tracks `activePeerFingerprint` across each trusted session, wires `claimedUSBSerials` and `activePeerFingerprints` callbacks to the unbound controller, and wakes the unbound controller's run loop immediately when a bound cabled session ends so USB-C → Wi-Fi fallback on unplug stays fast.
+
+**Verified:** `swift build --product WiredDisplayHost`, `swift test` (288 tests, 0 failures, including 4 new `DeviceClaimFilterTests`). Verified on physical hardware (2026-12-14, Release host `/Applications/WiredDisplayHost.app` + iPad Air 13-inch M2, Auto mode): 5m 08s continuous USB-C session (`15:22:53–15:28:01`) logged `0` USB-C `connection closed during setup` retries, `0` Wi-Fi retries, and `0` WARN/ERROR (two residual Wi-Fi dials occurred on initial host launch `15:22:42–15:22:52` before USB-C finished authenticating); unplugging USB-C failed over to Wi-Fi in ~1.2 s (`15:28:48–15:28:49`); replugging USB-C upgraded back to USB-C `4:4:4 10-bit` in ~0.95 s (`15:29:19–15:29:20`) with `0` USB retries (two residual Wi-Fi dials occurred `15:29:20–15:29:30` before Bonjour TXT `id` resolved, followed by `0` retries thereafter).
+
+## CHANGE ID: P1-282 — 42-minute Direct Wi-Fi audio soak (`P1-279`), per-transport Both Speakers sync delay with legacy migration, and post-underrun burst trimming
+
+**Files changed:** `Shared/Session/AudioJitterBuffer.swift`, `Shared/HostCore/BothSpeakersDelayPolicy.swift` (new), `macOSHost/Host/HostController.swift`, `macOSHost/Host/HostFleet.swift`, `macOSHost/Host/main.swift`, `Tests/Unit/WDSessionTests/SessionTests.swift`, `Tests/Unit/WDHostCoreTests/BothSpeakersDelayPolicyTests.swift` (new), `docs/CHANGELOG.md`, `docs/evidence/soak-2026-12-14-direct-wifi-run2/*` (local evidence, not published).
+
+**Soak verification (`5f17534`, 2026-12-14 `15:36:09–16:18:59`, 42.8 min continuous Direct Wi-Fi `awdl0`, Both Speakers active):**
+- `0` disconnects, `0` host WARN/ERROR (2,872 lines), `0` video drops, `0` USB retries; Mac thermal `nominal` (42/42), RSS median 77.1 MB, CPU median 10.6%.
+- Speaker audio over 42.0 min (`504,000` packets): `underruns` `+58` (**1.38/min**, down **84.5%** from 8.92/min on v0.5.18), `droppedFrames` `+257,044` (**6,120/min**, down **69.0%** from 19,729/min), owner confirmed **0 audible stutter**.
+- Remaining Both Speakers observation: after periodic AWDL pauses that caused underrun, stale queued audio arrived as a burst and stayed above `high` for several seconds while draining at 1 frame/pull (`4.2 ms/s`), and `bothSpeakersDelayMs` did not auto-switch between USB-C and Wi-Fi.
+
+**Change:**
+- `BothSpeakersDelayPolicy` / `HostController` / `HostFleet` / `main.swift`: store Both Speakers sync delay in separate per-transport keys (`bothSpeakersDelayMsUSB`, default **45 ms**; `bothSpeakersDelayMsWiFi`, default **65 ms**, matching `AcousticStageDSP.recommendedSyncDelayMs(isWiFi:)`), automatically switching on connect. One-time legacy migration routes existing `bothSpeakersDelayMs >= 55 ms` to Wi-Fi only (keeping USB-C at 45 ms) and `< 55 ms` to USB-C only (keeping Wi-Fi at 65 ms) so a Wi-Fi-tuned value never leaks into USB-C.
+- `AudioJitterBuffer`: added a 250 ms (`12,000`-frame) post-underrun recovery window; if burst arrivals exceed `high` during that window, stale frames are trimmed directly back to `targetFrames` with an RT-safe 64-frame (~1.33 ms) in-place linear crossfade on live playback. Jitter without an underrun never triggers trimming, and normal clock-drift correction stays at 1 frame/pull (`~0.4%`, no multi-frame pitch shift).
+
+**Verified:** `swift build --product WiredDisplayHost`, `swift test` (295 tests, 0 failures, including 120 ms / 200 ms / adjacent 220 ms pause tests, tonal 440 Hz sine-wave splice smoothness test, and 4 `BothSpeakersDelayPolicyTests`), and iPadOS `xcodebuild` (`WiredDisplayClient`, `BUILD SUCCEEDED`). Also verified on physical hardware (`e4804b6`, 2026-12-14 `16:35:48–17:06:34`, 30.8 min continuous Direct Wi-Fi `awdl0`, 15 min Both Speakers with auto 65 ms sync delay + 15 min iPad-only speaker; raw logs in `docs/evidence/soak-2026-12-14-direct-wifi-run3/`): `0` disconnects, `0` host WARN/ERROR, `0` video drops, `0` USB retries; `bufferedFrames` stayed tightly bounded at median `2,923` (60.9 ms), p95 `3,661` (76.3 ms), max `3,738` (77.9 ms — `0` samples over 80 ms, down from max `9,354` / 195 ms), `driftCorrections` dropped ~9× (`13,299`), with trade-off `underruns` `2.82/min` (Run 2: `1.38/min`) and trimmed/dropped audio `369 ms/min` (Run 2: `128 ms/min`). Owner confirmed no Both Speakers lag (only occasional soft micro-click) and acceptable iPad-only playback (*"tergolong aman"*).
+
+## CHANGE ID: P1-283 — README: a short clip of Settings › Audio
+
+**Request (owner):** use the owner's Settings recording on GitHub.
+
+**Change:** `docs/images/settings-audio.webp`, five seconds from the recording, shows the iPad being moved on the placement map. It sits at the top, right below the opening demo, where the owner wants it. The rest of the recording stays out: it shows the iPad's name, the pairing code and parts of device keys.
+
+**Verified:** frames checked by eye for names, codes and keys; the file carries no metadata; the feature is in v0.5.18.

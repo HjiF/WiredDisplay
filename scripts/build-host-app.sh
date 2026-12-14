@@ -167,8 +167,18 @@ echo "Done. Re-open the WiredDisplay menu bar panel to see the updated status."
 CMD
 chmod +x "$APP/Contents/Resources/TouchID/InstallTouchID.command" "$APP/Contents/Resources/TouchID/UninstallTouchID.command"
 
-HOST_PROFILE="${HOST_PROFILE:-docs/evidence/profiles/WiredDisplayHost.provisionprofile}"
-CAMERA_PROFILE="${CAMERA_PROFILE:-docs/evidence/profiles/WiredDisplayCamera.provisionprofile}"
+# In a git worktree, untracked local profiles live in the main checkout's
+# docs/evidence/profiles/. Resolve from git-common-dir so worktree builds never
+# silently drop the bundle ID or Camera System Extension (which resets macOS TCC).
+PROFILE_DIR="docs/evidence/profiles"
+if [[ ! -d "$PROFILE_DIR" ]]; then
+  GIT_COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$GIT_COMMON_DIR" && -d "$GIT_COMMON_DIR/../docs/evidence/profiles" ]]; then
+    PROFILE_DIR="$GIT_COMMON_DIR/../docs/evidence/profiles"
+  fi
+fi
+HOST_PROFILE="${HOST_PROFILE:-$PROFILE_DIR/WiredDisplayHost.provisionprofile}"
+CAMERA_PROFILE="${CAMERA_PROFILE:-$PROFILE_DIR/WiredDisplayCamera.provisionprofile}"
 HOST_BUNDLE_ID="dev.wireddisplay.host"
 EXTRA_ENTITLEMENTS=""
 if [[ -f "$HOST_PROFILE" && "$IDENTITY" != "-" ]]; then
@@ -242,6 +252,15 @@ if [[ -z "${INSTALL_DIR:-}" ]]; then
   fi
 fi
 mkdir -p "$INSTALL_DIR"
+if [[ -f "$INSTALL_DIR/WiredDisplayHost.app/Contents/Info.plist" && "${ALLOW_BUNDLE_ID_CHANGE:-0}" != "1" ]]; then
+  EXISTING_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INSTALL_DIR/WiredDisplayHost.app/Contents/Info.plist" 2>/dev/null || true)"
+  if [[ -n "$EXISTING_BUNDLE_ID" && "$EXISTING_BUNDLE_ID" != "$HOST_BUNDLE_ID" ]]; then
+    echo "error: refusing to overwrite $INSTALL_DIR/WiredDisplayHost.app ($EXISTING_BUNDLE_ID) with mismatched bundle ID ($HOST_BUNDLE_ID)." >&2
+    echo "       This would reset Screen Recording / Accessibility permissions and Keychain pairing." >&2
+    echo "       Pass HOST_PROFILE=<path> (or ALLOW_BUNDLE_ID_CHANGE=1 to override)." >&2
+    exit 1
+  fi
+fi
 if pgrep -x WiredDisplayHost >/dev/null; then echo "note: WiredDisplayHost is running; quit it before launching the new build"; fi
 rm -rf "$INSTALL_DIR/WiredDisplayHost.app"
 ditto "$APP" "$INSTALL_DIR/WiredDisplayHost.app"

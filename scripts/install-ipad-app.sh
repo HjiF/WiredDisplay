@@ -10,9 +10,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP="${1:-client}"
-if [ -z "${TEAM_ID:-}" ] && [ -f "docs/evidence/profiles/WiredDisplayHost.provisionprofile" ]; then
+PROFILE_DIR="docs/evidence/profiles"
+if [ ! -d "$PROFILE_DIR" ]; then
+  GIT_COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$GIT_COMMON_DIR" ] && [ -d "$GIT_COMMON_DIR/../docs/evidence/profiles" ]; then
+    PROFILE_DIR="$GIT_COMMON_DIR/../docs/evidence/profiles"
+  fi
+fi
+if [ -z "${TEAM_ID:-}" ] && [ -f "$PROFILE_DIR/WiredDisplayHost.provisionprofile" ]; then
   PROF_PLIST="$(mktemp "${TMPDIR:-/tmp}/wd-install-prof.XXXXXX.plist")"
-  if security cms -D -i "docs/evidence/profiles/WiredDisplayHost.provisionprofile" > "$PROF_PLIST" 2>/dev/null; then
+  if security cms -D -i "$PROFILE_DIR/WiredDisplayHost.provisionprofile" > "$PROF_PLIST" 2>/dev/null; then
     TEAM_ID="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.team-identifier" "$PROF_PLIST" 2>/dev/null || true)"
   fi
   rm -f "$PROF_PLIST"

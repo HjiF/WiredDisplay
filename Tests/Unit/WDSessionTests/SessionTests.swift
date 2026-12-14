@@ -433,6 +433,179 @@ final class AudioProtocolTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(buffer.stats.bufferedFrames - 1440), 480)
     }
 
+    func testJitterBufferSetAcceptingPausesWithoutOverflowOrUnderrun() {
+        let buffer = AudioJitterBuffer(channels: 1, targetFrames: 1440, maxFrames: 4800)
+        buffer.setAccepting(false)
+        // Simulate 200 ms of packets arriving while AVAudioSession reconfigures.
+        for _ in 0..<40 {
+            buffer.push(AudioPacket(channels: 1, samples: [Int16](repeating: 1000, count: 240)))
+        }
+        XCTAssertEqual(buffer.stats.bufferedFrames, 0)
+        XCTAssertEqual(buffer.stats.droppedFrames, 0)
+        XCTAssertEqual(buffer.stats.underruns, 0)
+        XCTAssertEqual(pull(buffer, frames: 240, channels: 1)[0], [Float](repeating: 0, count: 240))
+        XCTAssertEqual(buffer.stats.underruns, 0)
+
+        // Resume cleanly: prebuffers to target and plays without errors.
+        buffer.setAccepting(true)
+        buffer.push(AudioPacket(channels: 1, samples: [Int16](repeating: 16384, count: 1440)))
+        let out = pull(buffer, frames: 240, channels: 1)[0]
+        XCTAssertEqual(out[0], 0.5, accuracy: 0.001)
+        XCTAssertEqual(buffer.stats.underruns, 0)
+        XCTAssertEqual(buffer.stats.droppedFrames, 0)
+    }
+
+    func testJitterBufferWiFiProfileAbsorbsAWDLBurstWithoutUnderrunOrDrop() {
+        let buffer = AudioJitterBuffer(channels: 2, profile: .wired)
+        XCTAssertEqual(buffer.targetFrames, 1440)
+        XCTAssertEqual(buffer.maxFrames, 4800)
+
+        // Switching to Wi-Fi reconfigures headroom to 60 ms / 240 ms.
+        buffer.configure(.wifi)
+        XCTAssertEqual(buffer.targetFrames, 2880)
+        XCTAssertEqual(buffer.maxFrames, 11520)
+
+        // Prebuffer to 60 ms target and confirm playback starts.
+        buffer.push(AudioPacket(channels: 2, samples: [Int16](repeating: 16384, count: 2880 * 2)))
+        XCTAssertEqual(pull(buffer, frames: 240, channels: 2)[0][0], 0.5, accuracy: 0.001)
+
+        // Re-configuring with the same profile must be a no-op (does not clear buffered audio).
+        let beforeNoOp = buffer.stats.bufferedFrames
+        buffer.configure(.wifi)
+        XCTAssertEqual(buffer.stats.bufferedFrames, beforeNoOp)
+
+        // Simulate 45 ms AWDL channel-hop pause (9 x 5 ms pulls with no packets arriving),
+        // immediately followed by a 120 ms burst of queued audio packets.
+        for _ in 0..<9 {
+            _ = pull(buffer, frames: 240, channels: 2)
+        }
+        for _ in 0..<24 {
+            buffer.push(AudioPacket(channels: 2, samples: [Int16](repeating: 16384, count: 240 * 2)))
+        }
+        XCTAssertEqual(buffer.stats.underruns, 0)
+        XCTAssertEqual(buffer.stats.droppedFrames, 0)
+
+        // Switching back to wired restores 30 ms / 100 ms cleanly.
+        buffer.configure(.wired)
+        XCTAssertEqual(buffer.targetFrames, 1440)
+        XCTAssertEqual(buffer.maxFrames, 4800)
+        XCTAssertEqual(buffer.stats.bufferedFrames, 0)
+    }
+
+    private func sinePacket(phaseStart: inout Int, frames: Int, channels: Int, frequencyHz: Double = 440, amplitude: Double = 0.8) -> AudioPacket {
+        var samples = [Int16](repeating: 0, count: frames * channels)
+        let twoPiFOverFs = 2.0 * Double.pi * frequencyHz / 48_000.0
+        for f in 0..<frames {
+            let v = Int16((sin(Double(phaseStart + f) * twoPiFOverFs) * amplitude * 32767.0).rounded())
+            for c in 0..<channels { samples[f * channels + c] = v }
+        }
+        phaseStart += frames
+        return AudioPacket(channels: UInt8(channels), samples: samples)
+    }
+
+    /// Criteria (a)+(b): 120 ms and 200 ms radio pauses that trigger underrun trim
+    /// stale queued burst audio back to target immediately (0 s lag above `high`).
+    func testJitterBufferPostUnderrunTrim120msAnd200msPausesReturnImmediatelyToTarget() {
+        for pauseMs in [120, 200] {
+            let buffer = AudioJitterBuffer(channels: 2, profile: .wifi)
+            var phase = 0
+            // Prebuffer to 60 ms target and run steady state for 50 ms.
+            buffer.push(sinePacket(phaseStart: &phase, frames: 2880, channels: 2))
+            for _ in 0..<10 {
+                _ = pull(buffer, frames: 240, channels: 2)
+                buffer.push(sinePacket(phaseStart: &phase, frames: 240, channels: 2))
+            }
+            XCTAssertEqual(buffer.stats.underruns, 0)
+
+            // Radio pause: pulls continue while no packets arrive, causing underrun.
+            let pausePulls = pauseMs / 5
+            for _ in 0..<pausePulls {
+                _ = pull(buffer, frames: 240, channels: 2)
+            }
+            XCTAssertGreaterThanOrEqual(buffer.stats.underruns, 1, "pause \(pauseMs) ms should underrun 60 ms buffer")
+
+            // Radio resumes and delivers the queued burst in 5 ms chunks.
+            for _ in 0..<pausePulls {
+                buffer.push(sinePacket(phaseStart: &phase, frames: 240, channels: 2))
+            }
+            // Buffer must be trimmed right back to target (<= high = 3840), not left 120-200 ms behind.
+            XCTAssertLessThanOrEqual(buffer.stats.bufferedFrames, 3840, "pause \(pauseMs) ms left stale burst untrimmed")
+            XCTAssertGreaterThanOrEqual(buffer.stats.bufferedFrames, 2880)
+        }
+    }
+
+    /// Criteria (a)+(b): two adjacent 220 ms radio pauses both trim cleanly back to target.
+    func testJitterBufferPostUnderrunTrimTwoAdjacentPausesReturnToTarget() {
+        let buffer = AudioJitterBuffer(channels: 2, profile: .wifi)
+        var phase = 0
+        buffer.push(sinePacket(phaseStart: &phase, frames: 2880, channels: 2))
+        for _ in 0..<10 {
+            _ = pull(buffer, frames: 240, channels: 2)
+            buffer.push(sinePacket(phaseStart: &phase, frames: 240, channels: 2))
+        }
+
+        for pauseIndex in 1...2 {
+            // 220 ms pause (44 x 5 ms pulls).
+            for _ in 0..<44 {
+                _ = pull(buffer, frames: 240, channels: 2)
+            }
+            // Burst of 44 packets arrives.
+            for _ in 0..<44 {
+                buffer.push(sinePacket(phaseStart: &phase, frames: 240, channels: 2))
+            }
+            XCTAssertLessThanOrEqual(buffer.stats.bufferedFrames, 3840, "pause #\(pauseIndex) left stale burst untrimmed")
+            // 100 ms of normal playback between the two pauses.
+            for _ in 0..<20 {
+                _ = pull(buffer, frames: 240, channels: 2)
+                buffer.push(sinePacket(phaseStart: &phase, frames: 240, channels: 2))
+            }
+        }
+        XCTAssertGreaterThanOrEqual(buffer.stats.underruns, 2)
+        XCTAssertLessThanOrEqual(buffer.stats.bufferedFrames, 3840)
+    }
+
+    /// Criterion (b): trimming a live tonal 440 Hz sine wave during the post-underrun
+    /// recovery window must crossfade smoothly with no step-click discontinuity.
+    func testJitterBufferPostUnderrunTrimSpliceIsSmoothOnTonalSineWave() {
+        let buffer = AudioJitterBuffer(channels: 1, profile: .wifi)
+        var phase = 0
+        buffer.push(sinePacket(phaseStart: &phase, frames: 2880, channels: 1))
+        _ = pull(buffer, frames: 240, channels: 1)
+
+        // Force an underrun so the 250 ms recovery trim window opens.
+        for _ in 0..<15 {
+            _ = pull(buffer, frames: 240, channels: 1)
+        }
+        XCTAssertEqual(buffer.stats.underruns, 1)
+
+        // Resume playback cleanly with 60 ms of 440 Hz sine, and pull 20 ms (960 frames)
+        // so playback is live inside the 250 ms recovery window.
+        buffer.push(sinePacket(phaseStart: &phase, frames: 2880, channels: 1))
+        var waveform: [Float] = []
+        for _ in 0..<4 {
+            waveform.append(contentsOf: pull(buffer, frames: 240, channels: 1)[0])
+        }
+
+        // Inject a delayed burst (+100 ms = 4800 frames) while live inside the recovery window.
+        // Choose an odd frame count so old/new sine phases are strongly mismatched if unsmoothed.
+        let dropsBefore = buffer.stats.droppedFrames
+        buffer.push(sinePacket(phaseStart: &phase, frames: 4855, channels: 1))
+        XCTAssertGreaterThan(buffer.stats.droppedFrames, dropsBefore, "live post-underrun burst must trim")
+        XCTAssertLessThanOrEqual(buffer.stats.bufferedFrames, 3840)
+
+        // Pull across the splice boundary and verify max sample-to-sample step is smooth (no click).
+        for _ in 0..<4 {
+            waveform.append(contentsOf: pull(buffer, frames: 240, channels: 1)[0])
+        }
+        var maxStep: Float = 0
+        for i in 1..<waveform.count {
+            maxStep = max(maxStep, abs(waveform[i] - waveform[i - 1]))
+        }
+        // Pure 440 Hz @ 48 kHz amp 0.8 has natural max step ~0.046; an unsmoothed opposite-phase
+        // splice jumps >1.0. Crossfading over 64 frames keeps maxStep well below 0.12.
+        XCTAssertLessThan(maxStep, 0.12, "post-underrun trim splice produced a click (maxStep=\(maxStep))")
+    }
+
     func testJitterBufferTwoPointerPullMatchesArrayPull() {
         let buffer = AudioJitterBuffer(channels: 2, targetFrames: 1, maxFrames: 8)
         buffer.push(AudioPacket(channels: 2, samples: [16384, -16384, 8192, -8192]))
