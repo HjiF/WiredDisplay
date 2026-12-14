@@ -4572,3 +4572,9 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** `docs/images/settings-tour.webp`, the owner's 32-second recording at 1280 × 720, sits right below the opening demo. It replaces the five-second Settings › Audio clip that was there for a few minutes. Nothing is cut or blurred. The owner was told that it shows the iPad's name, a pairing code and shortened device keys.
 
 **Verified:** all 477 frames converted; the file carries no metadata; GitHub's README does not play an MP4 from the repository, so the recording is an animated WebP.
+
+## CHANGE ID: P1-284 — README: links to the website guides
+
+**Change:** a short "Guides" section between "Already using Sidecar?" and "What has been tested" links to five guides and the article index. Before this, the README linked only to the homepage and its comparison table. GitHub marks these links `nofollow`, so the purpose is to help readers, not to raise search rankings.
+
+**Verified:** every website link in the README answers 200, and `scripts/check-product-facts.py` passes.

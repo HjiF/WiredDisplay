@@ -108,6 +108,16 @@ If both devices use the same Apple Account and you just need a second screen, tr
 
 [Compare display options](https://wireddisplay.bawono.pro/#compare)
 
+## Guides
+
+- [Use an iPad as your Mac mini’s only display](https://wireddisplay.bawono.pro/guides/ipad-only-display-mac-mini/)
+- [Use an iPad as a webcam and speakers for your Mac](https://wireddisplay.bawono.pro/guides/ipad-webcam-speakers-mac/)
+- [Connect a work Mac and a personal iPad with different Apple Accounts](https://wireddisplay.bawono.pro/guides/sidecar-different-apple-account/)
+- [Build a portable Mac mini setup](https://wireddisplay.bawono.pro/articles/portable-mac-mini/)
+- [Check if an iPad can help with a broken MacBook screen](https://wireddisplay.bawono.pro/guides/macbook-broken-screen/)
+
+[See all guides and comparisons](https://wireddisplay.bawono.pro/articles/)
+
 ## What has been tested
 
 I use a Mac mini (M6) with a 13-inch iPad Air (M2) over USB-C at 60 Hz. Other users have reported setups with a MacBook Pro, a Mac mini (M1) or an iPad Pro. Performance at 120 Hz hasn’t been verified. Video is compressed, and full display latency hasn’t been measured.
