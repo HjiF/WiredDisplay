@@ -4459,3 +4459,16 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Request (owner):** show the release, download count and other badges at the top, as before.
 
 **Change:** the six badges moved from "For developers" to their earlier place, between the introduction and the download links. P1-271 had moved them down.
+
+## CHANGE ID: P1-274 — 2-hour continuous USB-C soak test on v0.5.18 (PASS)
+
+**Run (2026-12-14, 133.4 min continuous, 09:11:35–11:24:57):** real second-monitor workload on v0.5.18 (build 34), iPad Air 13-inch (M2) over USB-C (10G), `3180×2384` px (`1590×1192` pt HiDPI) @ 60 Hz HEVC 4:4:4 10-bit Display P3, with concurrent WiredDisplay Camera (`1920×1080` H.264 6 Mbps, 30 fps, Center Stage ON for 2h 12m), iPad Speaker ON, and iPad Microphone ON (toggled twice).
+
+**Results:**
+- **Stability:** 0 disconnects/reconnects, 0 host WARN/ERROR lines (9,801 log lines), 0 host video frames dropped, 0 held for backlog. One iOS camera interruption recovered automatically in 2.7 s without interrupting display or audio.
+- **Host resources (133 samples @ 60 s):** RSS 124.6 MB start → 43.6 MB median, 45.5 MB end (no leak); CPU 15.1% median (p95 18.7%, max 25.0%); threads steady at 20–21 (range 18–27); host log growth 9.94 KB/min.
+- **Display pipeline:** 350,268 frames encoded (4 replaced before encode on host; 641 / 0.18% replaced before shown on iPad). Host `capture->sendQueue` p50 11.35 ms / p95 12.85 ms (`encode` p50 9.40 ms, `convert` p50 1.87 ms); USB-C `sent->enqueued` p50 0.30 ms / p95 0.50 ms; iPad `enqueued->glass` p50 33.30 ms / p95 39.60 ms (`decode` p50 5.57 ms, `GPU` p50 2.41 ms, `submit->glass` p50 27.46 ms); control RTT p50 0.84 ms / p95 1.59 ms.
+- **Camera (concurrent 2h 12m):** 237,150 frames at steady 30 fps (min 30, max 31); iPad `C0->C2` p50 11.08 ms / p95 13.43 ms; host `C5->C9` p50 1.77 ms / p95 2.09 ms. Meets the `BENCHMARK_SPEC.md` 2-hour continuous camera target.
+- **Audio:** Speaker 1,495,000 packets sent (30 underruns, 80,321 droppedFrames — concentrated around two `AVAudioSession` Playback ↔ PlayAndRecord mic toggles and one burst at 09:19; ~1 isolated underrun per 13 min in steady state). Mic 436,000 packets received (0 droppedFrames, 3 underruns).
+
+**Change:** closed the open 2-hour USB-C soak item in `docs/POWER_LOCK_WAKE.md` and `AGENTS.md`. Raw logs and telemetry saved locally in `docs/evidence/soak-2026-12-14/` (not published).

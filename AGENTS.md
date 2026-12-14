@@ -94,7 +94,7 @@ Unreleased work on `main` stays off the site. Deploy only on the owner's yes.
 - The owner's priorities: 60 Hz, the lowest latency, and the best picture.
 
 ### Open items
-- Not run yet: a 2-hour soak; the 20-cycle lock, sleep and screensaver series (each needs the user).
+- Not run yet: the 20-cycle lock, sleep and screensaver series (each needs the user). (2-hour USB-C soak passed on 2026-12-14, P1-274.)
 - PLW-06: the speaker tap keeps coreaudiod's idle-sleep assertion while the iPad speaker is on.
 - Bitrate scaling at 120 Hz needs a ProMotion iPad to test.
 - Not tested: two iPads at once, coexistence with Sidecar or DisplayLink.

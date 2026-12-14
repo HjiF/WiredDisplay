@@ -73,7 +73,7 @@ What macOS 27 actually reports, measured here:
 | Screensaver → lock (after 300 s) → unlock | 0 | **NOT RUN** | — |
 | Sleep during connect or negotiation; unplug during sleep; fast user switching; login window; FileVault | 0 | **NOT RUN** | — |
 | Waking the Mac from system sleep with the iPad keyboard or trackpad | 0 | **NOT SUPPORTED (by design)**: the host process and usbmux transport are frozen while the Mac sleeps, so iPad input cannot reach it. Display sleep and screensaver can be woken by an iPad pointer move. | — |
-| 2-hour soak | 0 | **NOT RUN** in this pass. The last soak was 30 min on 2026-11-18 (`CHANGELOG` P1-029). | — |
+| 2-hour soak | 1 (133 min) | **PASS** on 2026-12-14 (v0.5.18 build 34, USB-C 10G, concurrent 4:4:4 10-bit display + 1080p30 camera + speaker + mic; `CHANGELOG` P1-274): 0 disconnects, 0 WARN/ERROR, 0 host drops, RSS steady at 43.6 MB median. | no interruption |
 
 Build and tests after the changes: `swift test` 146/146 passed; the host was built, installed and relaunched.
 
