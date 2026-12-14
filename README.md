@@ -94,14 +94,14 @@ For calls, install the optional audio driver and camera extension in WiredDispla
 
 You can also copy text on one device and paste it on the other, or send files across. An optional administrator installation lets you approve selected Mac prompts with Touch ID or Face ID on your iPad. Your Mac password remains available and is required after a restart.
 
-[Explore all features](docs/FEATURES.md)
+[See all features](docs/FEATURES.md)
 
 ## Already using Sidecar?
 
 If both devices use the same Apple Account and you just need a second screen, try Sidecar first. WiredDisplay is worth a look when you want to:
 
-- care for the picture. Over USB-C, the Mac draws at your iPad’s own resolution, and you choose the quality. The goal is to feel like a screen plugged straight into your Mac;
-- approve with a fingerprint or a glance on a Mac without Touch ID, such as a Mac mini;
+- get a sharp picture. Over USB-C, the Mac draws at your iPad’s own resolution, and you choose the quality. I’m aiming for something close to a monitor plugged into the Mac;
+- approve Mac prompts with the iPad’s Touch ID or Face ID, for example on a Mac mini without a Touch ID keyboard;
 - stay on the cable, or go wireless on your local network after pairing;
 - use your iPad’s camera or microphone on your Mac;
 - connect an iPad that uses a different Apple Account.

@@ -78,7 +78,6 @@ Each row cites its evidence: hardware use (HW), unit tests (UT), the host log (L
 | PAM / AuthorizationPlugin, Touch ID | Implemented, partially verified | P1-081–P1-110, P1-117; build 16 plugin installed here (audit #6) |
 | DMG / IPA, Extras install and remove | Implemented, verified | Releases 0.5.5/0.5.6; Install Extras run on this Mac |
 | Android client | Experimental | Not released as an APK |
-| SideStore Connect distribution | Unsupported (for now) | Workflow disabled: 404, no org access |
 
 ## 4. Architecture and instrumentation inventory
 

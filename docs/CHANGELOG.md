@@ -4596,3 +4596,25 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** "What's New" on the Mac and the iPad, the Mac update card and the update status messages no longer mention notarization. Only displayed text and two item IDs changed. The updater still checks the signature, the bundle ID, the team ID and the Gatekeeper assessment before it installs anything. Installed copies show the new text after the next release.
 
 **Verified:** `swift build`, `swift test` and an iPad simulator build pass.
+
+## CHANGE ID: P1-288 — Remove the last AltStore and SideStore workflow items
+
+**OBJECTIVE:** The iPad app ships only through TestFlight (D-046). The owner asked to remove AltStore and SideStore from every workflow item.
+
+**FILES CHANGED:** `AGENTS.md`, `docs/DEVELOPMENT_PROTOCOL.md`, `docs/M0_BASELINE.md`, `docs/CHANGELOG.md`.
+
+**IMPLEMENTATION SUMMARY:**
+- GitHub: the workflow "Update App Source (source.json)" is disabled. Its file left `main` with P1-262, but the old release tags still contain it, so editing an old release note started it again.
+- GitHub: the branch `source` (the `source.json` feed) and the unused secret `SIDESTORE_ACCESS_TOKEN` are deleted, with the owner's approval.
+- `docs/DEVELOPMENT_PROTOCOL.md` (REL-001): the sideloading check is now a TestFlight check. It pointed to `SIDESTORE.md`, which no longer exists.
+- `docs/M0_BASELINE.md`: the SideStore Connect row is removed.
+- `AGENTS.md`: the state section names TestFlight as the only channel.
+- Kept: older changelog entries and D-044, which are history, and the rule in `scripts/check-product-facts.py` that rejects these names in public text.
+
+**VERIFIED:** `scripts/check-product-facts.py` and its tests pass. GitHub reports the workflow as `disabled_manually`. No Swift code changed.
+
+## CHANGE ID: P1-290 — README: plainer wording
+
+**Change:** three lines in the README now say things more directly: the link to the feature list, and the picture quality and Touch ID / Face ID points under "Already using Sidecar?". No claim was added.
+
+**Verified:** `scripts/check-product-facts.py` passes.
