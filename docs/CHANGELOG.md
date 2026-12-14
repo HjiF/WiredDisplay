@@ -4453,3 +4453,9 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** `scripts/publish-public.sh` accepts the full host name of the website. The scan still stops every other use of the same identifier, including other addresses on that domain.
 
 **Verified:** the README links pass; a name, an e-mail address and another host on the domain are still stopped.
+
+## CHANGE ID: P1-273 — README: the badges are back at the top
+
+**Request (owner):** show the release, download count and other badges at the top, as before.
+
+**Change:** the six badges moved from "For developers" to their earlier place, between the introduction and the download links. P1-271 had moved them down.

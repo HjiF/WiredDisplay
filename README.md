@@ -16,6 +16,15 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/sibawono/WiredDisplay/releases/latest"><img src="https://img.shields.io/github/v/release/sibawono/WiredDisplay?label=Release&color=007AFF" alt="Latest release"></a>
+  <a href="https://github.com/sibawono/WiredDisplay/releases"><img src="https://img.shields.io/github/downloads/sibawono/WiredDisplay/total?label=Downloads&color=34C759" alt="Total downloads"></a>
+  <a href="https://github.com/sibawono/WiredDisplay/actions/workflows/tests.yml"><img src="https://github.com/sibawono/WiredDisplay/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B%20%28Apple%20silicon%29-black?logo=apple" alt="macOS 14 or later, Apple silicon">
+  <img src="https://img.shields.io/badge/iPadOS-17%2B-black?logo=apple" alt="iPadOS 17+">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/sibawono/WiredDisplay?color=gray" alt="GPL-3.0 License"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/sibawono/WiredDisplay/releases/latest"><strong>Download the Mac app from Releases</strong></a>
   &nbsp;·&nbsp;
   <a href="https://testflight.apple.com/join/Jv2ZT4GU"><strong>Get the iPad beta on TestFlight</strong></a>
@@ -172,15 +181,6 @@ without leaving the Mac desktop.
 ## For developers
 
 [Building from source](docs/BUILDING.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-
-<p align="center">
-  <a href="https://github.com/sibawono/WiredDisplay/releases/latest"><img src="https://img.shields.io/github/v/release/sibawono/WiredDisplay?label=Release&color=007AFF" alt="Latest release"></a>
-  <a href="https://github.com/sibawono/WiredDisplay/releases"><img src="https://img.shields.io/github/downloads/sibawono/WiredDisplay/total?label=Downloads&color=34C759" alt="Total downloads"></a>
-  <a href="https://github.com/sibawono/WiredDisplay/actions/workflows/tests.yml"><img src="https://github.com/sibawono/WiredDisplay/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B%20%28Apple%20silicon%29-black?logo=apple" alt="macOS 14 or later, Apple silicon">
-  <img src="https://img.shields.io/badge/iPadOS-17%2B-black?logo=apple" alt="iPadOS 17+">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/sibawono/WiredDisplay?color=gray" alt="GPL-3.0 License"></a>
-</p>
 
 ## License
 
