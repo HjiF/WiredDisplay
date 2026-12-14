@@ -49,7 +49,7 @@
 
 ### 1. Install on your Mac
 
-Download the `WiredDisplay-<version>.dmg` file from the [latest release](https://github.com/sibawono/WiredDisplay/releases/latest). Open it, drag **WiredDisplayHost** into **Applications**, then open the app. Look for it in the menu bar. The official Mac download is signed and notarized.
+Download the `WiredDisplay-<version>.dmg` file from the [latest release](https://github.com/sibawono/WiredDisplay/releases/latest). Open it, drag **WiredDisplayHost** into **Applications**, then open the app. Look for it in the menu bar.
 
 <details>
 <summary>Prefer Homebrew?</summary>

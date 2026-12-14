@@ -23,8 +23,7 @@ Option A — DMG (recommended):
   1. Open WiredDisplay-<version>.dmg and drag WiredDisplayHost.app into
      /Applications (must be in /Applications so macOS allows the built-in
      WiredDisplay Camera System Extension).
-  2. Open WiredDisplayHost.app. Release builds are signed with an Apple
-     Developer ID and notarized by Apple — no Gatekeeper workarounds needed.
+  2. Open WiredDisplayHost.app. Its icon appears in the menu bar.
 
 Option B — Homebrew:
   brew install --cask sibawono/tap/wireddisplay
@@ -97,9 +96,7 @@ Cara A — DMG (disarankan):
   1. Buka WiredDisplay-<version>.dmg lalu seret WiredDisplayHost.app ke folder
      /Applications (wajib di /Applications agar macOS mengizinkan ekstensi
      kamera native WiredDisplay Camera).
-  2. Buka WiredDisplayHost.app. Build rilis sudah bertanda tangan Apple
-     Developer ID dan dinotarisasi Apple — langsung terbuka tanpa warning
-     Gatekeeper.
+  2. Buka WiredDisplayHost.app. Ikonnya muncul di menu bar.
 
 Cara B — Homebrew:
   brew install --cask sibawono/tap/wireddisplay

@@ -4584,3 +4584,9 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** the "Guides" section now starts with the website's general guide to using an iPad as a second monitor. It was published after P1-284.
 
 **Verified:** the link answers 200, and `scripts/check-product-facts.py` passes.
+
+## CHANGE ID: P1-286 — README and guide: shorter install text
+
+**Change:** the README and the installation guide (EN and ID) no longer mention notarization. The guide now says where to find the app after opening it: in the menu bar. Nothing about the build changed. The apps' own "What's New" text can follow in the next release.
+
+**Verified:** `scripts/check-product-facts.py` passes.
