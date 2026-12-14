@@ -218,7 +218,7 @@ final class UpdateChecker: NSObject {
                 }
                 try Task.checkCancellation()
 
-                self.state = .installing(release, status: "Verifying signature & notarization…")
+                self.state = .installing(release, status: "Verifying the update…")
                 let verified = try await Task.detached(priority: .userInitiated) {
                     try Self.extractAndVerifyDMG(
                         dmgPath: dmgPath,
@@ -310,7 +310,7 @@ final class UpdateChecker: NSObject {
             case .signatureInvalid(let s): return "Update signature check failed: \(s)"
             case .bundleIDMismatch(let e, let a): return "Bundle ID mismatch (expected \(e), got \(a))."
             case .teamIDMismatch(let e, let a): return "Developer Team ID mismatch (expected \(e), got \(a))."
-            case .notarizationFailed(let s): return "Apple notarization check failed: \(s)"
+            case .notarizationFailed(let s): return "macOS could not verify the update: \(s)"
             case .downgradeBlocked(let s, let i): return "Update version \(s) is not newer than installed \(i)."
             case .swapFailed(let s): return "Could not replace app bundle: \(s)"
             }

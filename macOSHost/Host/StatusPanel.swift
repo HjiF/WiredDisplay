@@ -1664,7 +1664,7 @@ struct StatusPanelView: View {
                     Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor).frame(width: 18)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("WiredDisplay \(release.version) Is Available").font(.system(size: 12, weight: .semibold))
-                        Text("Signed and notarized update ready to install. You have \(s.version).")
+                        Text("Ready to install. You have \(s.version).")
                             .font(.system(size: 10.5)).foregroundStyle(Color.caption)
                             .fixedSize(horizontal: false, vertical: true)
                     }

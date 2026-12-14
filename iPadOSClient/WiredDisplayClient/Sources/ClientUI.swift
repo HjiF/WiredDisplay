@@ -933,10 +933,10 @@ struct WhatsNewSheet: View {
             detail: "Hide the floating Controls circle from Mac Settings for an unobstructed screen, and tap with 4 fingers anytime to open Controls."
         ),
         FeatureItem(
-            id: "notarized",
+            id: "reliability",
             symbol: "checkmark.shield",
-            title: "Notarized Mac Host & Reliability",
-            detail: "Apple-notarized macOS host with native Audio Installer, Data Protection Keychain, and reliable Installer.app Touch ID."
+            title: "Mac Host Reliability",
+            detail: "Native Audio Installer, pairing keys in the Data Protection Keychain, and reliable Touch ID in Installer.app."
         )
     ]
 

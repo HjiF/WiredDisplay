@@ -4590,3 +4590,9 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** the README and the installation guide (EN and ID) no longer mention notarization. The guide now says where to find the app after opening it: in the menu bar. Nothing about the build changed. The apps' own "What's New" text can follow in the next release.
 
 **Verified:** `scripts/check-product-facts.py` passes.
+
+## CHANGE ID: P1-287 — Apps: plainer "What's New" and update text
+
+**Change:** "What's New" on the Mac and the iPad, the Mac update card and the update status messages no longer mention notarization. Only displayed text and two item IDs changed. The updater still checks the signature, the bundle ID, the team ID and the Gatekeeper assessment before it installs anything. Installed copies show the new text after the next release.
+
+**Verified:** `swift build`, `swift test` and an iPad simulator build pass.

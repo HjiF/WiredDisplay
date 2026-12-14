@@ -1512,7 +1512,7 @@ struct SettingsWindowView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             SettingsRow(symbol: "arrow.down.circle.fill", tint: .accentColor,
                                         title: "WiredDisplay \(release.version) is available",
-                                        subtitle: "Signed and notarized update ready to install. You have \(s.version).") {
+                                        subtitle: "Ready to install. You have \(s.version).") {
                                 EmptyView()
                             }
                             HStack(spacing: 8) {
@@ -1698,7 +1698,7 @@ struct SettingsWindowView: View {
             id: "in-app-update",
             symbol: "arrow.down.circle",
             title: "In-App Mac Updates",
-            detail: "Download, verify Apple notarization, and install new Mac host releases directly from About settings."
+            detail: "Check for, download, and install new Mac releases directly from About settings."
         ),
         WhatsNewItem(
             id: "camera",
@@ -1719,10 +1719,10 @@ struct SettingsWindowView: View {
             detail: "Install the virtual audio driver via macOS Installer.app and play synchronized sound on Mac and iPad speakers together."
         ),
         WhatsNewItem(
-            id: "notarized",
+            id: "reliability",
             symbol: "checkmark.shield",
-            title: "Notarized Host & Keychain Reliability",
-            detail: "Apple-notarized Developer ID build with Data Protection Keychain (no password prompts after updates) and reliable Installer.app Touch ID."
+            title: "Keychain & Installer Reliability",
+            detail: "Pairing keys in the Data Protection Keychain, with no password prompts after updates, and reliable Touch ID in Installer.app."
         )
     ]
 
