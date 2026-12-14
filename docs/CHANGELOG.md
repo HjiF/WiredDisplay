@@ -4434,3 +4434,22 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Request (owner):** add the picture quality and low latency over USB-C, the iPad's Touch ID or Face ID for a Mac without biometrics, and the choice to go wireless.
 
 **Change:** three points in "Do you need it if you have Sidecar?". The near-native feel is written as the goal, with a footnote that the video is compressed and that the delay of the whole picture is not measured.
+
+## CHANGE ID: P1-271 — README: install first, developer pages of their own, and correct pairing steps
+
+**Request (owner):** merge the README from the v1.3 documentation review, with corrections.
+
+**Change:**
+- `README.md`: install and help come before the story. The build steps, the diagram and the repository map moved to the new `docs/BUILDING.md` and `docs/ARCHITECTURE.md`. The comparison table is now a link to the website. The cable advice (P1-268) and the three reasons (P1-270) stay, in shorter form.
+- Pairing: the README and the guide (EN and ID) said to confirm the code on both devices. On a first install only the iPad asks, because the Mac accepts the first iPad over USB-C by itself (D-023, `HostController.authorize`). The Mac asks from the second iPad on.
+- `CONTRIBUTING.md` and `docs/BUILDING.md`: Xcode 26 or later instead of 16. The sources call `glassEffect` and `NSGlassEffectView` without a compiler check, so an older SDK cannot build them.
+
+**Verified:** see `scripts/check-product-facts.py` and the code named above. No app code changed.
+
+## CHANGE ID: P1-272 — The publish scan lets the website address through
+
+**Request (owner):** allow the website link in the README.
+
+**Change:** `scripts/publish-public.sh` accepts the full host name of the website. The scan still stops every other use of the same identifier, including other addresses on that domain.
+
+**Verified:** the README links pass; a name, an e-mail address and another host on the domain are still stopped.

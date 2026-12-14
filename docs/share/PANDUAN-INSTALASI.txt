@@ -43,8 +43,9 @@ and configure it later in Settings… (menu bar › Settings…).
 -----------------
 1. Plug your iPad into your Mac with a USB-C data cable and open WiredDisplay
    on the iPad.
-2. On first connection, confirm the 6-digit security code on both Mac and iPad
-   and tap Pair. All traffic (both USB-C and Wi-Fi) is end-to-end encrypted
+2. When the iPad shows a 6-digit code, tap Pair. The Mac accepts your first
+   iPad without asking. If you add another iPad later, the Mac asks too:
+   check that both show the same code. All traffic (both USB-C and Wi-Fi) is end-to-end encrypted
    with AES-256-GCM.
 3. Grant Screen Recording permission on your Mac (required to stream the
    display). Grant Accessibility if you want touch, Apple Pencil, or keyboard
@@ -117,8 +118,9 @@ diatur kapan saja lewat Settings… (menu bar › Settings…).
 ----------------------
 1. Colokkan iPad ke Mac dengan kabel USB-C data, lalu buka app WiredDisplay di
    iPad.
-2. Pada koneksi pertama, cocokkan kode keamanan 6 digit di Mac dan iPad lalu
-   ketuk Pair. Seluruh koneksi (baik USB-C maupun Wi-Fi) terenkripsi penuh
+2. Saat iPad menampilkan kode 6 digit, ketuk Pair. Mac menerima iPad pertamamu
+   tanpa bertanya. Kalau nanti kamu menambah iPad lain, Mac juga akan bertanya:
+   pastikan kode di keduanya sama. Seluruh koneksi (baik USB-C maupun Wi-Fi) terenkripsi penuh
    dengan AES-256-GCM.
 3. Izinkan Screen Recording di Mac (wajib untuk menampilkan layar ke iPad).
    Izinkan Accessibility jika ingin memakai sentuhan, Apple Pencil, dan

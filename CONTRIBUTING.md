@@ -23,7 +23,9 @@ file names. Never post passwords, keys or tokens.
 
 ## Code
 
-You need Xcode 16 or later on a Mac with Apple silicon.
+You need Xcode 26 or later on a Mac with Apple silicon.
+[Building from source](docs/BUILDING.md) covers signing and where the apps are installed, and
+[Architecture](docs/ARCHITECTURE.md) shows how the parts fit together.
 
 ```bash
 swift build --product WiredDisplayHost

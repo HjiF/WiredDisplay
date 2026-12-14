@@ -10,8 +10,10 @@ CONFIRM="${2:-}"
 HANDOVER=docs/evidence/LOCAL-HANDOVER.md
 RX="$(grep -A1 'Identifier scan list' "$HANDOVER" | sed -n 's/.*`\(.*\)`.*/\1/p' | head -1)"
 [ -n "$RX" ] || { echo "no identifier list found in $HANDOVER" >&2; exit 1; }
-# Words that contain an identifier without being one: the public noreply handle, Indonesian "memanggil".
-ALLOWED='sibawono|memanggil'
+# Allowed although they contain an identifier: the public noreply handle, Indonesian "memanggil", and the website's
+# address, which the GitHub repository already shows (owner's decision, P1-272). Only this full host name passes.
+# Its dots stay unescaped so that this line passes the scan too.
+ALLOWED='sibawono|memanggil|wireddisplay.bawono.pro'
 
 MAIN_AT_START="$(git rev-parse main)" PUBLIC_AT_START="$(git rev-parse public)"
 INDEX_DIR="$(mktemp -d)"
