@@ -4565,10 +4565,10 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 
 **Verified:** `swift build --product WiredDisplayHost`, `swift test` (295 tests, 0 failures, including 120 ms / 200 ms / adjacent 220 ms pause tests, tonal 440 Hz sine-wave splice smoothness test, and 4 `BothSpeakersDelayPolicyTests`), and iPadOS `xcodebuild` (`WiredDisplayClient`, `BUILD SUCCEEDED`). Also verified on physical hardware (`e4804b6`, 2026-12-14 `16:35:48–17:06:34`, 30.8 min continuous Direct Wi-Fi `awdl0`, 15 min Both Speakers with auto 65 ms sync delay + 15 min iPad-only speaker; raw logs in `docs/evidence/soak-2026-12-14-direct-wifi-run3/`): `0` disconnects, `0` host WARN/ERROR, `0` video drops, `0` USB retries; `bufferedFrames` stayed tightly bounded at median `2,923` (60.9 ms), p95 `3,661` (76.3 ms), max `3,738` (77.9 ms — `0` samples over 80 ms, down from max `9,354` / 195 ms), `driftCorrections` dropped ~9× (`13,299`), with trade-off `underruns` `2.82/min` (Run 2: `1.38/min`) and trimmed/dropped audio `369 ms/min` (Run 2: `128 ms/min`). Owner confirmed no Both Speakers lag (only occasional soft micro-click) and acceptable iPad-only playback (*"tergolong aman"*).
 
-## CHANGE ID: P1-283 — README: a short clip of Settings › Audio
+## CHANGE ID: P1-283 — README: a tour of the menu bar and Settings
 
-**Request (owner):** use the owner's Settings recording on GitHub.
+**Request (owner):** show the whole recording on GitHub, unedited, so people see what the menu bar and Settings look like ("tampilkan full videonya aja sih di github apa adanya").
 
-**Change:** `docs/images/settings-audio.webp`, five seconds from the recording, shows the iPad being moved on the placement map. It sits at the top, right below the opening demo, where the owner wants it. The rest of the recording stays out: it shows the iPad's name, the pairing code and parts of device keys.
+**Change:** `docs/images/settings-tour.webp`, the owner's 32-second recording at 1280 × 720, sits right below the opening demo. It replaces the five-second Settings › Audio clip that was there for a few minutes. Nothing is cut or blurred. The owner was told that it shows the iPad's name, a pairing code and shortened device keys.
 
-**Verified:** frames checked by eye for names, codes and keys; the file carries no metadata; the feature is in v0.5.18.
+**Verified:** all 477 frames converted; the file carries no metadata; GitHub's README does not play an MP4 from the repository, so the recording is an animated WebP.

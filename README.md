@@ -39,8 +39,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/settings-audio.webp" width="640" alt="WiredDisplay Settings window (Audio): the iPad is dragged from the left of the Mac to above it, then to its right, and the description of the sound changes each time"><br>
-  Turn on <strong>Play on Mac Speakers Too</strong>, then show WiredDisplay where the iPad stands on your desk.
+  <img src="docs/images/settings-tour.webp" width="760" alt="A tour on the Mac: the WiredDisplay menu bar popover opens, then Settings goes through Overview, General, Display, Audio, Input, Camera, Biometrics &amp; Security and Files"><br>
+  The menu bar and Settings on the Mac. The frame rate reads low here because little on the screen is moving.
 </p>
 
 ## Install
