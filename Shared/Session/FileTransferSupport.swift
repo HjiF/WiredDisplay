@@ -17,7 +17,10 @@ public enum FileTransferSupport {
             .last
             .map(String.init) ?? ""
         var cleaned = lastComponent.unicodeScalars.filter { scalar in
+            // Format characters (bidi overrides, zero-width) can disguise a
+            // name such as "photo\u{202E}gpj.app" (CL-003).
             scalar.value >= 0x20 && scalar.value != 0x7F && scalar != ":"
+                && scalar.properties.generalCategory != .format
         }.map(String.init).joined()
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         while cleaned.hasPrefix(".") {

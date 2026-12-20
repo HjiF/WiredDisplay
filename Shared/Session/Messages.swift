@@ -160,7 +160,7 @@ public enum ControlMessage: Sendable, Equatable {
     /// pixels wide and high (portrait: taller than wide). The host rebuilds
     /// the display to match.
     case panelSize(width: UInt32, height: UInt32)
-    /// Bidirectional: Display Space (0 = Default/native, 1 = More, 2 = Most).
+    /// Bidirectional: Display Space (0 = Default/native, 1 = More, 2 = Most, 3 = Larger, 4 = Largest).
     case displaySpace(UInt8)
     /// Bidirectional: Quality preset (0 = Balanced, 1 = Pro, 2 = Ultra, 3 = High Color).
     case qualityPreset(UInt8)
@@ -207,6 +207,15 @@ public enum ControlMessage: Sendable, Equatable {
                    bitrateMbps: UInt16, dropped: UInt32, transport: String)
     /// Host -> client: hide the floating Controls circle on the iPad while streaming for a clean display.
     case controlsButtonHidden(Bool)
+    /// Client -> host: iPadOS viewport geometry for Layer 1 Adaptive Viewport (multi-window / Stage Manager / fullscreen).
+    case viewportSize(width: UInt32, height: UInt32, scale: UInt8, isFullscreen: Bool)
+    /// Host -> client: Layer 2 Wi-Fi congestion stream scale percent (100 = native, 75, 60).
+    /// Lets the iPad keep native drawable size and disable overscale sharpening while scaled.
+    case streamScale(percent: UInt8)
+    /// Host → client: whether Shared Clipboard is on at the Mac. The iPad sends
+    /// copied text only while it is (CL-016). Older iPads ignore it; an iPad
+    /// that never receives it sends nothing.
+    case clipboardState(enabled: Bool)
 }
 
 /// Canonical message format signed by the iPad Secure Enclave and verified by `pam_wireddisplay.so`.
@@ -339,7 +348,7 @@ public enum InputEvent: Sendable, Equatable {
 
 public enum SessionCodec {
     private enum ControlTag: UInt8 {
-        case hello = 1, streamConfig, requestKeyframe, ping, pong, bye, audioRoute, videoActive, authHello, authProof, decodeFailed, brightness, cursor, cursorImage, panelSize, displaySpace, qualityPreset, volume, sleepMac, authChallenge, authResponse, biometricPublicKey, cameraState, cameraRequestKeyframe, hostNotice, clipboardText, macLockState, requestUnlock, batteryStatus, fileStart, fileChunk, fileEnd, fileAck, proBitrate, liveStats, controlsButtonHidden
+        case hello = 1, streamConfig, requestKeyframe, ping, pong, bye, audioRoute, videoActive, authHello, authProof, decodeFailed, brightness, cursor, cursorImage, panelSize, displaySpace, qualityPreset, volume, sleepMac, authChallenge, authResponse, biometricPublicKey, cameraState, cameraRequestKeyframe, hostNotice, clipboardText, macLockState, requestUnlock, batteryStatus, fileStart, fileChunk, fileEnd, fileAck, proBitrate, liveStats, controlsButtonHidden, viewportSize, streamScale, clipboardState
     }
 
     private enum InputTag: UInt8 {
@@ -492,6 +501,18 @@ public enum SessionCodec {
         case .controlsButtonHidden(let hidden):
             writer.u8(ControlTag.controlsButtonHidden.rawValue)
             writer.u8(hidden ? 1 : 0)
+        case .viewportSize(let width, let height, let scale, let isFullscreen):
+            writer.u8(ControlTag.viewportSize.rawValue)
+            writer.u32(width)
+            writer.u32(height)
+            writer.u8(scale)
+            writer.u8(isFullscreen ? 1 : 0)
+        case .clipboardState(let enabled):
+            writer.u8(ControlTag.clipboardState.rawValue)
+            writer.u8(enabled ? 1 : 0)
+        case .streamScale(let percent):
+            writer.u8(ControlTag.streamScale.rawValue)
+            writer.u8(percent)
         case .cursorImage(let image):
             writer.u8(ControlTag.cursorImage.rawValue)
             writer.f32(image.width)
@@ -593,7 +614,7 @@ public enum SessionCodec {
             message = .panelSize(width: width, height: height)
         case .displaySpace:
             let raw = try reader.u8()
-            guard raw <= 3 else { throw WireError.invalidValue("displaySpace \(raw)") }
+            guard raw <= 4 else { throw WireError.invalidValue("displaySpace \(raw)") }
             message = .displaySpace(raw)
         case .qualityPreset:
             let raw = try reader.u8()
@@ -693,6 +714,22 @@ public enum SessionCodec {
                                  bitrateMbps: bitrateMbps, dropped: dropped, transport: transport)
         case .controlsButtonHidden:
             message = .controlsButtonHidden(try reader.u8() != 0)
+        case .clipboardState:
+            message = .clipboardState(enabled: try reader.u8() != 0)
+        case .viewportSize:
+            let width = try reader.u32(), height = try reader.u32()
+            let scale = try reader.u8(), fullscreen = try reader.u8()
+            guard (1...16384).contains(width), (1...16384).contains(height),
+                  (1...4).contains(scale), fullscreen <= 1 else {
+                throw WireError.invalidValue("viewportSize \(width)x\(height)@\(scale)x")
+            }
+            message = .viewportSize(width: width, height: height, scale: scale, isFullscreen: fullscreen == 1)
+        case .streamScale:
+            let percent = try reader.u8()
+            guard (25...100).contains(percent) else {
+                throw WireError.invalidValue("streamScale \(percent)")
+            }
+            message = .streamScale(percent: percent)
         case .cursorImage:
             let width = try reader.f32(), height = try reader.f32()
             let hotX = try reader.f32(), hotY = try reader.f32()

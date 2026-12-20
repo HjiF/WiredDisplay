@@ -169,6 +169,8 @@ final class VideoEncoder: @unchecked Sendable {
     /// still current, checked and sent under one lock, so a late frame from
     /// the previous lane can never follow the new lane's keyframe.
     private let outputLock = NSLock()
+    /// Asks for a new keyframe when an accepted frame is lost in the output callback (CR-009).
+    private let failureRecovery = OSAllocatedUnfairLock(initialState: EncodeFailureRecovery())
     private var epoch: UInt64 = 0
 
     private let repeatQueue = DispatchQueue(label: "wireddisplay.host.encoder.repeat")
@@ -208,13 +210,13 @@ final class VideoEncoder: @unchecked Sendable {
          onUnit: @escaping @Sendable (SampleBuffers.EncodedFrame, UInt64) -> Void) throws {
         self.codec = codec
         self.fps = max(fps, 1)
-        self.maxInFlightEncode = 3
+        let chroma: ChromaMode = codec == .hevc ? requested : .c420 // 4:4:4 needs HEVC RExt
+        self.chroma = chroma
+        self.maxInFlightEncode = EncoderRateLimits.maxInFlightEncode(isFull444: chroma == .c444)
         self.idleFlushDelay = EncoderRateLimits.hevcIdleFlushDelay(fps: self.fps)
         self.cursorInVideo = cursorInVideo
         self.wifi = wifi
         self.onUnit = onUnit
-        let chroma: ChromaMode = codec == .hevc ? requested : .c420 // 4:4:4 needs HEVC RExt
-        self.chroma = chroma
         let tenBit = requestedTenBit && codec == .hevc // no hardware 10-bit H.264
         self.tenBit = tenBit
         let common = (codec: codec, width: width, height: height, fps: fps, bitrateMbps: bitrateMbps,
@@ -455,18 +457,35 @@ final class VideoEncoder: @unchecked Sendable {
         let lane: Lane
         let force: Bool
         let epoch: UInt64
+        let generation: UInt64
+        let replay: Bool
 
         /// This job, carrying the keyframe of one it replaces.
         func forcing(_ also: Bool) -> Job {
-            Job(captureTime: captureTime, source: source, lane: lane, force: force || also, epoch: epoch)
+            Job(captureTime: captureTime, source: source, lane: lane, force: force || also, epoch: epoch,
+                generation: generation, replay: replay)
         }
     }
 
     /// Hands a job to the submit queue; a job already waiting there is
     /// replaced by this newer one (its keyframe request carries over).
     private func schedule(_ job: Job, presentationTime: CMTime) {
+        // A delayed idle replay must never replace a freshly captured picture.
+        if job.replay && stateLock.withLock({ job.generation != frameGeneration }) {
+            if job.force { stateLock.withLock { pendingKeyframe = true } }
+            trace(job, "stale-replay")
+            return
+        }
         if let backlog = sendBacklog, backlog() >= Self.backlogLimit {
             let retry: Bool = stateLock.withLock {
+                if let held = heldForBacklog,
+                   !FrameSampling.mayReplace(current: held.job.generation, currentReplay: held.job.replay,
+                                              incoming: job.generation, incomingReplay: job.replay) {
+                    heldForBacklog = (held.job.forcing(job.force), held.time)
+                    trace(job, "backlog-rejected")
+                    return false
+                }
+                if let held = heldForBacklog { trace(held.job, "backlog-replaced") }
                 heldForBacklog = (job.forcing(heldForBacklog?.job.force ?? false), presentationTime)
                 guard !backlogRetryScheduled else { return false }
                 backlogRetryScheduled = true
@@ -480,12 +499,29 @@ final class VideoEncoder: @unchecked Sendable {
             // Supersede any older frame held for backlog so retryHeldFrame() cannot
             // later submit a stale frame out of order after this newer one.
             let staleHeld = heldForBacklog
+            if let staleHeld,
+               !FrameSampling.mayReplace(current: staleHeld.job.generation, currentReplay: staleHeld.job.replay,
+                                          incoming: job.generation, incomingReplay: job.replay) {
+                heldForBacklog = (staleHeld.job.forcing(job.force), staleHeld.time)
+                trace(job, "backlog-rejected")
+                return nil
+            }
+            if let staleHeld { trace(staleHeld.job, "backlog-replaced") }
             heldForBacklog = nil
             let effectiveJob = job.forcing(staleHeld?.job.force ?? false)
             if submitting || inFlightGPU >= 2 {
                 let replaced = waitingSubmit
                 waitingSubmit = (effectiveJob.forcing(replaced?.job.force ?? false), presentationTime)
-                if replaced != nil { stats.coalesced() }
+                if let replaced {
+                    if !FrameSampling.mayReplace(current: replaced.job.generation, currentReplay: replaced.job.replay,
+                                                 incoming: job.generation, incomingReplay: job.replay) {
+                        waitingSubmit = (replaced.job.forcing(job.force), replaced.time)
+                        trace(job, "submit-rejected")
+                        return nil
+                    }
+                    stats.coalesced(stage: "submit", replay: replaced.job.replay)
+                    trace(replaced.job, "submit-replaced")
+                }
                 return nil
             }
             submitting = true
@@ -554,7 +590,7 @@ final class VideoEncoder: @unchecked Sendable {
         let force = pendingKeyframe
         pendingKeyframe = false
         return Job(captureTime: isReplay ? .invalid : lastCaptureTime, source: source, lane: stillActive ? still! : motion, force: force,
-                   epoch: outputLock.withLock { epoch })
+                   epoch: outputLock.withLock { epoch }, generation: frameGeneration, replay: isReplay)
     }
 
     /// Call with `stateLock` held: makes the other lane current.
@@ -650,7 +686,10 @@ final class VideoEncoder: @unchecked Sendable {
             return (takeJob(), isMotion, reason)
         }
         stats.frame(dirty: dirtyFraction, motion: motionFrame, reason: reason)
-        if let job { schedule(job, presentationTime: presentationTime) }
+        if let job {
+            trace(job, "capture")
+            schedule(job, presentationTime: presentationTime)
+        }
         if motionFrame { scheduleRefinement(step: 0) }
     }
 
@@ -683,14 +722,32 @@ final class VideoEncoder: @unchecked Sendable {
     /// from idle/typing bursts (>= 25 ms gap) without extra locking.
     private var lastSubmitNanos: UInt64 = 0
     private var pendingEncode: PreparedFrame?
+    private var latestPreparedGeneration: UInt64 = 0
+    private let traceSession = UUID().uuidString
+
+    private func trace(_ job: Job, _ stage: String) {
+        guard FrameSampling.traceEnabled else { return }
+        Log.info("frame trace host \(traceSession) source=\(job.generation) replay=\(job.replay) \(stage)")
+    }
 
     private func enqueuePrepared(_ frame: PreparedFrame) {
+        var restoreKeyframe = false
         let shouldStart: Bool = encodeHandoffLock.withLock {
+            guard frame.job.generation >= latestPreparedGeneration,
+                  pendingEncode.map({ FrameSampling.mayReplace(
+                    current: $0.job.generation, currentReplay: $0.job.replay,
+                    incoming: frame.job.generation, incomingReplay: frame.job.replay) }) ?? true else {
+                restoreKeyframe = frame.job.force
+                trace(frame.job, "prepared-rejected")
+                return false
+            }
+            latestPreparedGeneration = frame.job.generation
             if encodeRunning || inFlightEncode >= maxInFlightEncode {
                 var next = frame
                 if let replaced = pendingEncode {
                     next.job = next.job.forcing(replaced.job.force)
-                    stats.coalesced()
+                    stats.coalesced(stage: "prepared", replay: replaced.job.replay)
+                    trace(replaced.job, "prepared-replaced")
                 }
                 pendingEncode = next
                 return false
@@ -699,6 +756,7 @@ final class VideoEncoder: @unchecked Sendable {
             inFlightEncode += 1
             return true
         }
+        if restoreKeyframe { stateLock.withLock { pendingKeyframe = true } }
         guard shouldStart else { return }
         encodeQueue.async { [weak self] in self?.drainEncodes(frame) }
     }
@@ -760,6 +818,7 @@ final class VideoEncoder: @unchecked Sendable {
 
     private func submit(_ job: Job, presentationTime: CMTime) {
         guard !invalidated.withLock({ $0 }) else { return }
+        trace(job, "conversion-start")
         let lane = job.lane
         let hostAtSubmit = CMClockGetTime(CMClockGetHostTimeClock())
         let sourceAgeAtSubmit = CMTimeGetSeconds(CMTimeSubtract(hostAtSubmit, job.captureTime))
@@ -776,6 +835,7 @@ final class VideoEncoder: @unchecked Sendable {
                     self.stats.converted(nanos: converted &- convertStart)
                     self.releaseGPUSlot()
                     guard succeeded else {
+                        self.trace(job, "conversion-failed")
                         Log.warn("\(laneLabel) async GPU conversion failed; frame dropped")
                         if job.force { self.stateLock.withLock { self.pendingKeyframe = true } }
                         return
@@ -797,6 +857,7 @@ final class VideoEncoder: @unchecked Sendable {
         let converted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         if lane.transfer != nil { stats.converted(nanos: converted &- convertStart) }
         guard let pixelBuffer = prepared else {
+            trace(job, "conversion-failed")
             Log.warn("\(lane.label) conversion failed; frame dropped")
             if job.force { stateLock.withLock { pendingKeyframe = true } }
             return
@@ -805,23 +866,40 @@ final class VideoEncoder: @unchecked Sendable {
                                       sourceAgeAtSubmit: sourceAgeAtSubmit, convertStart: convertStart, converted: converted))
     }
 
+    /// A frame the encoder accepted never reached the send queue: ask for a
+    /// keyframe so the iPad does not keep a broken or stale picture (CR-009).
+    private func recoverLostFrame(_ failure: EncodeFailureRecovery.Failure, forced: Bool, epoch frameEpoch: UInt64) {
+        guard !invalidated.withLock({ $0 }) else { return } // the session is being torn down
+        // Not nested: the callback can run inside CompleteFrames, which holds only submitLock.
+        let currentLane = outputLock.withLock { epoch == frameEpoch }
+        let now = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9
+        guard failureRecovery.withLock({
+            $0.shouldRequestKeyframe(after: failure, forced: forced, currentLane: currentLane, now: now)
+        }) else { return }
+        Log.info("encoder: frame lost after submit (\(failure)); requesting a keyframe")
+        requestKeyframe()
+    }
+
     private func encodePrepared(_ job: Job, pixelBuffer: CVPixelBuffer, presentationTime: CMTime,
                                 sourceAgeAtSubmit: Double, convertStart: UInt64, converted: UInt64) {
         let lane = job.lane
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let delta: UInt64? = lastSubmitNanos == 0 ? nil : (now &- lastSubmitNanos)
-        let pipelineAsync = codec == .hevc && EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: delta)
+        let pipelineAsync = codec == .hevc && EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: delta,
+                                                                                   isFull444: chroma == .c444)
         lastSubmitNanos = now
         let submittedOK: Bool = {
             submitLock.lock()
             defer { submitLock.unlock() }
             guard !invalidated.withLock({ $0 }), outputLock.withLock({ job.epoch == epoch }) else { return false }
             let frameEpoch = job.epoch
+            let forced = job.force
             let frameProperties = job.force ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
             let kind: VideoCodecKind = codec == .hevc ? .hevc : .h264
             let onUnit = onUnit
             let outputLock = outputLock
             let stats = stats
+            trace(job, "encode-submit")
             let submitted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let label = lane.label
             let signposter = signposter
@@ -833,7 +911,9 @@ final class VideoEncoder: @unchecked Sendable {
                     defer { self?.releaseEncodeSlot() }
                     signposter.endInterval("encodeFrame", signpostState)
                     guard status == noErr, let sample else {
+                        self?.trace(job, "encode-failed")
                         if status != noErr { Log.warn("encode failed: \(status)") }
+                        self?.recoverLostFrame(status != noErr ? .encoderError : .noOutput, forced: forced, epoch: frameEpoch)
                         return
                     }
                     do {
@@ -842,8 +922,12 @@ final class VideoEncoder: @unchecked Sendable {
                                       bytes: frame.annexB.count)
                         outputLock.lock()
                         defer { outputLock.unlock() }
-                        guard self?.epoch == frameEpoch else { return } // superseded lane
+                        guard self?.epoch == frameEpoch else {
+                            self?.trace(job, "lane-superseded")
+                            return
+                        }
                         let sent = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                        self?.trace(job, "encoded wire=\(sent)")
                         if FrameSampling.isSampled(sent), sourceAgeAtSubmit.isFinite {
                             let toSendQueue = Double(sent &- convertStart) / 1e6
                             Log.info(String(format: "frame host %llu: capture->sendQueue %.3f ms; capture->convert %.3f; convert %.3f; convert->submit %.3f; encode+pack %.3f",
@@ -855,9 +939,11 @@ final class VideoEncoder: @unchecked Sendable {
                         onUnit(frame, sent)
                     } catch {
                         Log.warn("encoded sample not convertible: \(error)")
+                        self?.recoverLostFrame(.packaging, forced: forced, epoch: frameEpoch)
                     }
                 }
             if status != noErr {
+                trace(job, "encode-submit-failed")
                 Log.warn("encode submit failed: \(status)")
                 if job.force { requestKeyframe() }
                 return false
@@ -989,7 +1075,13 @@ private final class LaneStats: @unchecked Sendable {
 
     /// A waiting frame replaced by a newer one before it was encoded.
     private var replaced = 0
-    func coalesced() { lock.withLock { replaced += 1 } } // leaf lock, like laneSwitch
+    private var replacementStages: [String: Int] = [:]
+    func coalesced(stage: String, replay: Bool) {
+        lock.withLock {
+            replaced += 1
+            replacementStages[stage + (replay ? "-replay" : "-live"), default: 0] += 1
+        }
+    } // leaf lock, like laneSwitch
 
     func encoded(label: String, nanos: UInt64, bytes count: Int) {
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -1004,14 +1096,14 @@ private final class LaneStats: @unchecked Sendable {
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let snapshot: (latencies: [String: [Double]], bytes: [String: Int], dirty: [Double],
                        conversions: [Double], motionFrames: Int, switches: Int,
-                       reasons: [String: Int], replaced: Int, elapsedSec: Double)? = lock.withLock {
+                       reasons: [String: Int], replaced: Int, replacements: [String: Int], elapsedSec: Double)? = lock.withLock {
             let elapsedNanos = now &- windowStart
             guard elapsedNanos >= 5_000_000_000 else { return nil }
             let elapsedSec = max(Double(elapsedNanos) / 1e9, 0.1)
             windowStart = now
-            let snap = (latencies, bytes, dirty, conversions, motionFrames, switches, reasons, replaced, elapsedSec)
+            let snap = (latencies, bytes, dirty, conversions, motionFrames, switches, reasons, replaced, replacementStages, elapsedSec)
             latencies = [:]; bytes = [:]; dirty = []; conversions = []
-            motionFrames = 0; switches = 0; reasons = [:]; replaced = 0
+            motionFrames = 0; switches = 0; reasons = [:]; replaced = 0; replacementStages = [:]
             return snap
         }
         guard let s = snapshot else { return }
@@ -1038,5 +1130,8 @@ private final class LaneStats: @unchecked Sendable {
         }
         let line = "lanes: \(parts.joined(separator: "; ")); motion frames \(s.motionFrames)/\(d.count) (\(s.reasons.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))), switches \(s.switches), replaced before encode \(s.replaced), \(dirtyText)"
         Log.info(line)
+        if !s.replacements.isEmpty {
+            Log.info("frame replacements: " + s.replacements.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+        }
     }
 }

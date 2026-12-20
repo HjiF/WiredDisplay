@@ -347,6 +347,14 @@ public enum SampleBuffers {
                                     presentationTime: CMTime, displayImmediately: Bool = true) throws -> CMSampleBuffer {
         let totalBytes = parsed.pictureByteCount
         guard totalBytes > 0 else { throw Error.noDataBuffer }
+        // CR-004: the ranges come from a scan of possibly another array; copy only
+        // when every range lies inside these bytes and the total matches.
+        var rangeBytes = 0
+        for range in parsed.pictureRanges {
+            guard range.lowerBound >= 0, range.upperBound <= annexB.count else { throw Error.noDataBuffer }
+            rangeBytes += 4 + range.count
+        }
+        guard rangeBytes == totalBytes else { throw Error.noDataBuffer }
 
         var block: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(

@@ -58,30 +58,43 @@ enum {
 
 #define kDeviceCount 4
 
-// Speaker volume (scalar 0...1, mapped linearly onto -64...0 dB) and mute.
+// Speaker volume (scalar 0...1, perceptual quadratic amplitude curve over -48...0 dB) and mute.
 // Written by property calls, read lock-free by the IO path.
-#define kVolumeMinDB (-64.0f)
+// Matches macOS built-in speaker perceptual loudness: 20% -> -27.2 dB, 50% -> -11.9 dB, 100% -> 0 dB.
+#define kVolumeMinDB (-48.0f)
 #define kVolumeMaxDB (0.0f)
+#define kVolumeMinGain (0.0039810717f) // 10^(-48 / 20)
 static _Atomic float gSpeakerVolume = 1.0f;
 static _Atomic UInt32 gSpeakerMute = 0;
 
+static Float32 ScalarToGain(Float32 scalar) {
+    if (scalar <= 0.0f) return kVolumeMinGain;
+    if (scalar >= 1.0f) return 1.0f;
+    return kVolumeMinGain + (1.0f - kVolumeMinGain) * scalar * scalar;
+}
+
 static Float32 ScalarToDB(Float32 scalar) {
-    if (scalar < 0) scalar = 0;
-    if (scalar > 1) scalar = 1;
-    return kVolumeMinDB + (kVolumeMaxDB - kVolumeMinDB) * scalar;
+    if (scalar <= 0.0f) return kVolumeMinDB;
+    if (scalar >= 1.0f) return kVolumeMaxDB;
+    return 20.0f * log10f(ScalarToGain(scalar));
 }
 
 static Float32 DBToScalar(Float32 db) {
-    if (db < kVolumeMinDB) db = kVolumeMinDB;
-    if (db > kVolumeMaxDB) db = kVolumeMaxDB;
-    return (db - kVolumeMinDB) / (kVolumeMaxDB - kVolumeMinDB);
+    if (db <= kVolumeMinDB) return 0.0f;
+    if (db >= kVolumeMaxDB) return 1.0f;
+    Float32 gain = powf(10.0f, db / 20.0f);
+    Float32 norm = (gain - kVolumeMinGain) / (1.0f - kVolumeMinGain);
+    if (norm <= 0.0f) return 0.0f;
+    if (norm >= 1.0f) return 1.0f;
+    return sqrtf(norm);
 }
 
 static Float32 SpeakerGain(void) {
-    if (atomic_load(&gSpeakerMute)) return 0;
+    if (atomic_load(&gSpeakerMute)) return 0.0f;
     Float32 scalar = atomic_load(&gSpeakerVolume);
-    if (scalar <= 0) return 0;
-    return powf(10.0f, ScalarToDB(scalar) / 20.0f);
+    if (scalar <= 0.0f) return 0.0f;
+    if (scalar >= 1.0f) return 1.0f;
+    return ScalarToGain(scalar);
 }
 
 // One loopback: a ring written by one device's output and read by its

@@ -1,0 +1,17 @@
+// SpeakerMuteControl.iig — Lock-free mute control for "iPad Speaker (DriverKit)".
+
+#ifndef SpeakerMuteControl_h
+#define SpeakerMuteControl_h
+
+#include <Availability.h>
+#include <AudioDriverKit/IOUserAudioBooleanControl.iig>
+
+class LOCALONLY SpeakerMuteControl : public IOUserAudioBooleanControl
+{
+public:
+    virtual void free() override;
+    void BindState(void* state_ptr) LOCALONLY;
+    virtual kern_return_t HandleChangeControlValue(bool in_control_value) LOCALONLY override;
+};
+
+#endif /* SpeakerMuteControl_h */

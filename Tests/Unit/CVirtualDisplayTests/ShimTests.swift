@@ -44,6 +44,10 @@ final class ShimTests: XCTestCase {
             config { $0.refreshRate = 0 },
             config { $0.refreshRate = 500 },
             config { $0.refreshRate = .infinity },
+            config { $0.refreshDeadline = -0.001 },
+            config { $0.refreshDeadline = 0.2 },
+            config { $0.refreshDeadline = .nan },
+            config { $0.refreshDeadline = .infinity },
             config { $0.name = "" },
         ]
         for (index, bad) in invalid.enumerated() {

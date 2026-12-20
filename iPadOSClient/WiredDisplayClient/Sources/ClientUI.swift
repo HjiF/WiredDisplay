@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
+import WDSession
 
 // Presentation for the iPad app. SwiftUI on plain values (UIKit only for font metrics, no
 // session objects), so every state can be rendered and reviewed on its own.
@@ -319,16 +320,24 @@ struct StatusScreen: View {
     @State private var heroCenter: CGPoint? = nil
     /// The hero icon's centre in global coordinates: the warp's vanishing point.
     var onHeroIconCenter: (CGPoint) -> Void = { _ in }
+    var multiMac = MultiMacState()
+    var multiMacActions = MultiMacActions()
     @AppStorage("wd.onboardingDone") private var onboardingDone = false
     @AppStorage("wd.lastSeenWhatsNewVersion") private var lastSeenWhatsNewVersion = ""
     @Environment(\.wdReduceMotion) private var reduceMotion
     @State private var waitingSince = Date()
     @State private var appeared = false
     @State private var showWhatsNew = false
+    @State private var showConnectHelp = false
     static let replugHintDelay: TimeInterval = 20
 
     private var currentAppVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.9"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.18"
+    }
+
+    /// Shows What's New only for returning users after an app upgrade, never on first run.
+    private var shouldShowUpgradeWhatsNew: Bool {
+        !lastSeenWhatsNewVersion.isEmpty && lastSeenWhatsNewVersion != currentAppVersion
     }
 
     private let iconGradient = Brand.iconGradient
@@ -340,12 +349,32 @@ struct StatusScreen: View {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.88)) {
                         onboardingDone = true
                     }
-                    if lastSeenWhatsNewVersion != currentAppVersion {
+                    if lastSeenWhatsNewVersion.isEmpty {
+                        lastSeenWhatsNewVersion = currentAppVersion
+                    } else if shouldShowUpgradeWhatsNew {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                             showWhatsNew = true
                         }
                     }
                 }
+                .transition(.opacity)
+            } else if !multiMac.pairedMacs.isEmpty {
+                MacDeckView(
+                    statusStage: info.stage,
+                    multiMac: multiMac,
+                    actions: multiMacActions,
+                    departing: departing,
+                    onHeroIconCenter: { center in
+                        heroCenter = center
+                        onHeroIconCenter(center)
+                    },
+                    onShowWelcome: {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.88)) {
+                            onboardingDone = false
+                        }
+                    },
+                    onShowWhatsNew: { showWhatsNew = true }
+                )
                 .transition(.opacity)
             } else {
                 waitingHome
@@ -356,7 +385,7 @@ struct StatusScreen: View {
         // so the column does not drift while the user is reading it (P1-171).
         .animation(reduceMotion ? nil : Motion.statusSwap, value: heroTitle)
         .onAppear {
-            if onboardingDone && lastSeenWhatsNewVersion != currentAppVersion {
+            if onboardingDone && shouldShowUpgradeWhatsNew {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     showWhatsNew = true
                 }
@@ -364,6 +393,12 @@ struct StatusScreen: View {
         }
         .onChange(of: info.stage, initial: true) { _, stage in
             if stage == .waitingForMac { waitingSince = Date() }
+            if !onboardingDone && (stage == .connecting || stage == .connected) {
+                onboardingDone = true
+                if lastSeenWhatsNewVersion.isEmpty {
+                    lastSeenWhatsNewVersion = currentAppVersion
+                }
+            }
         }
         .sheet(isPresented: $showWhatsNew, onDismiss: {
             lastSeenWhatsNewVersion = currentAppVersion
@@ -424,64 +459,29 @@ struct StatusScreen: View {
                         .opacity(appeared ? 1 : 0)
                         .offset(y: appeared ? 0 : 10)
 
-                        // Balanced equal-height studio cards (no empty square void)
-                        let cards = statusCards
-                        if wide {
-                            HStack(alignment: .top, spacing: 16) {
-                                ForEach(Array(cards.enumerated()), id: \.offset) { idx, item in
-                                    OnboardingFeatureCard(
-                                        symbol: item.symbol,
-                                        title: item.title,
-                                        detail: item.detail,
-                                        gradient: iconGradient,
-                                        equalHeight: true,
-                                        highlighted: item.highlighted,
-                                        badge: item.badge,
-                                        mood: stateMood
-                                    )
-                                    .opacity(appeared ? 1 : 0)
-                                    .offset(y: appeared ? 0 : 14)
-                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35).delay(0.05 + Double(idx) * 0.05), value: appeared)
-                                }
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: 820)
+                        // Focused single-surface Connect Guide (leaves clean vertical slot for
+                        // K-026 paired Mac list + "Connect a New Mac" without dead controls).
+                        connectGuideCard
+                            .frame(maxWidth: 500)
+                            .opacity(appeared ? 1 : 0)
+                            .offset(y: appeared ? 0 : 12)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.35).delay(0.06), value: appeared)
                             .departs(departing, toward: heroCenter, order: 1)
-                        } else {
-                            VStack(spacing: 12) {
-                                ForEach(Array(cards.enumerated()), id: \.offset) { idx, item in
-                                    OnboardingFeatureCard(
-                                        symbol: item.symbol,
-                                        title: item.title,
-                                        detail: item.detail,
-                                        gradient: iconGradient,
-                                        equalHeight: false,
-                                        highlighted: item.highlighted,
-                                        badge: item.badge,
-                                        mood: stateMood
-                                    )
-                                    .opacity(appeared ? 1 : 0)
-                                    .offset(y: appeared ? 0 : 12)
-                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35).delay(0.05 + Double(idx) * 0.05), value: appeared)
-                                }
-                            }
-                            .frame(maxWidth: 520)
-                            .departs(departing, toward: heroCenter, order: 1)
-                        }
 
                         TimelineView(.periodic(from: .now, by: 1)) { context in
-                            if info.stage == .waitingForMac,
-                               context.date.timeIntervalSince(waitingSince) >= Self.replugHintDelay {
+                            let delayed = info.stage == .waitingForMac
+                                && context.date.timeIntervalSince(waitingSince) >= Self.replugHintDelay
+                            if delayed || showConnectHelp {
                                 ReplugHint(onReconnect: onReconnect, mood: stateMood)
-                                    .frame(maxWidth: wide ? 820 : 520)
-                                    .transition(reduceMotion ? .opacity.animation(.easeOut(duration: 0.3))
-                                                : .opacity.combined(with: .move(edge: .bottom)).animation(.easeOut(duration: 0.3)))
+                                    .frame(maxWidth: 500)
+                                    .transition(reduceMotion ? .opacity.animation(.easeOut(duration: 0.25))
+                                                : .opacity.combined(with: .move(edge: .bottom)).animation(.easeOut(duration: 0.25)))
                             }
                         }
 
                         if case .failed = info.stage {
                             Button(action: onReconnect) {
-                                Label("Reconnect", systemImage: "arrow.clockwise")
+                                Label("Try Again", systemImage: "arrow.clockwise")
                                     .font(.wd(15, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 26)
@@ -497,7 +497,28 @@ struct StatusScreen: View {
                                 .font(.wd(13))
                                 .foregroundStyle(Brand.warn)
                                 .multilineTextAlignment(.center)
-                                .frame(maxWidth: 600)
+                                .frame(maxWidth: 500)
+                        }
+
+                        if info.stage == .waitingForMac {
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                    showConnectHelp.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(showConnectHelp ? "Hide connection help" : "Need help connecting?")
+                                    Image(systemName: showConnectHelp ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .font(.wd(13.5, weight: .medium))
+                                .foregroundStyle(Brand.muted)
+                                .frame(minHeight: 44)
+                                .padding(.horizontal, 12)
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(appeared ? 1 : 0)
+                            .departs(departing, toward: heroCenter, order: 0)
                         }
 
                         HStack(spacing: 10) {
@@ -544,7 +565,7 @@ struct StatusScreen: View {
             // The staggered entrance introduces the screen once per launch; when a session
             // ends, the screen simply fades back in with its content already in place (P1-171).
             // Also skipped when What's New is about to cover the screen: the sheet is what the user sees.
-            let whatsNewPending = lastSeenWhatsNewVersion != currentAppVersion
+            let whatsNewPending = shouldShowUpgradeWhatsNew
             if reduceMotion || Self.introduced || whatsNewPending { appeared = true }
             else { withAnimation(.easeOut(duration: 0.35)) { appeared = true } }
             Self.introduced = true
@@ -612,36 +633,34 @@ struct StatusScreen: View {
         case .starting:
             return "Starting WiredDisplay…"
         case .waitingForMac:
-            return "Ready to Connect"
+            return "Connect to a Mac"
         case .connecting:
             if info.hostNotice != nil {
-                return info.macName.isEmpty ? "Waiting for the Mac" : "Waiting for \(info.macName)"
+                return info.macName.isEmpty ? "Allow Screen Recording on Mac" : "Allow Screen Recording on \(info.macName)"
             }
             return info.macName.isEmpty ? "Connecting to Mac…" : "Connecting to \(info.macName)…"
         case .connected:
             return info.macName.isEmpty ? "Connected" : "Connected to \(info.macName)"
         case .failed:
-            return "Unable to Start"
+            return "Unable to Connect"
         }
     }
 
     private var heroSubtitle: String {
         switch info.stage {
         case .starting:
-            return "Preparing USB-C and encrypted local Wi-Fi listeners."
+            return "Preparing USB-C connection."
         case .waitingForMac:
-            return "Connect over USB-C or local Wi-Fi."
+            return "Plug in once to start your Mac display."
         case .connecting:
             if let notice = info.hostNotice { return notice }
             if isConnectingWiFi {
                 if let ssid = info.wifiName, !ssid.isEmpty {
-                    return "Establishing encrypted local Wi-Fi session on “\(ssid)”."
+                    return "Connecting over local Wi-Fi on “\(ssid)”."
                 }
-                return "Establishing encrypted local Wi-Fi session with your Mac."
-            } else if isConnectingUSB {
-                return "Establishing encrypted USB-C session with your Mac."
+                return "Connecting over local Wi-Fi."
             }
-            return "Establishing encrypted session with your Mac."
+            return "Connecting over USB-C."
         case .connected:
             return "Opening your Mac display…"
         case .failed(let reason):
@@ -678,9 +697,9 @@ struct StatusScreen: View {
         switch info.stage {
         case .connected: return "Connected via \(info.activeTransport ?? "USB-C")"
         case .connecting: return connectingPillText
-        case .waitingForMac: return "Listening: USB-C · \(wifiLabel)"
-        case .starting: return "Starting listeners…"
-        case .failed: return "Listener stopped"
+        case .waitingForMac: return "Waiting for USB-C"
+        case .starting: return "Starting…"
+        case .failed: return "Connection paused"
         }
     }
 
@@ -740,70 +759,119 @@ struct StatusScreen: View {
         return "Connecting…"
     }
 
-    private struct StatusCardItem {
-        let symbol: String
-        let title: String
-        let detail: String
-        let highlighted: Bool
-        let badge: String?
+    @ViewBuilder
+    private var connectGuideCard: some View {
+        let isDark = statusColorScheme == .dark
+        let accent = stateMood.accent(dark: isDark)
+
+        if let notice = info.hostNotice, info.stage == .connecting {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.orange.opacity(isDark ? 0.20 : 0.12))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "rectangle.inset.filled.badge.record")
+                        .font(.system(size: 20, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(Brand.warn)
+                }
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Action needed on your Mac")
+                        .font(.wd(15, weight: .semibold))
+                        .foregroundStyle(Brand.text)
+                    Text(notice)
+                        .font(.wd(14))
+                        .lineSpacing(2)
+                        .foregroundStyle(Brand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(IPadHeaderStatusGlass(tintColor: stateMood.primaryGlow, cornerRadius: 22, textSurface: true))
+        } else {
+            VStack(spacing: 16) {
+                // Proportional hardware diagram matching Mac Setup Assistant (Mac > iPad, continuous cable).
+                HStack(spacing: 0) {
+                    VStack(spacing: 4) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 28, weight: .regular))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Brand.text.opacity(0.75))
+                            .frame(width: 44, height: 32, alignment: .bottom)
+                        Text("Mac")
+                            .font(.wd(11.5, weight: .medium))
+                            .foregroundStyle(Brand.muted)
+                    }
+
+                    ZStack {
+                        Capsule()
+                            .fill(accent.opacity(0.38))
+                            .frame(width: 84, height: 2)
+                        Image(systemName: "cable.connector.horizontal")
+                            .font(.system(size: 13, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 6)
+                            .background(Brand.tile, in: Capsule())
+                    }
+                    .padding(.bottom, 16)
+                    .padding(.horizontal, 10)
+
+                    VStack(spacing: 4) {
+                        Image(systemName: "ipad.landscape")
+                            .font(.system(size: 22, weight: .regular))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(accent)
+                            .frame(width: 38, height: 32, alignment: .bottom)
+                        Text("iPad")
+                            .font(.wd(11.5, weight: .medium))
+                            .foregroundStyle(Brand.text)
+                    }
+                }
+                .accessibilityHidden(true)
+
+                Divider().overlay(Brand.hair)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    guideStepRow(number: "1", text: "Open WiredDisplayHost on your Mac.")
+                    guideStepRow(number: "2", text: "Plug in a USB-C data cable to start automatically.")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+            .modifier(IPadHeaderStatusGlass(tintColor: stateMood.primaryGlow, cornerRadius: 22, textSurface: true))
+        }
     }
 
-    private var statusCards: [StatusCardItem] {
-        let connectSymbol: String
-        let connectTitle: String
-        let connectDetail: String
-        let connectBadge: String?
-
-        if isConnectingUSB {
-            connectSymbol = "cable.connector"
-            connectTitle = "Connecting via USB-C"
-            connectDetail = "Wired USB-C link active for lowest latency and full Retina clarity."
-            connectBadge = "USB-C"
-        } else if isConnectingWiFi {
-            connectSymbol = "wifi"
-            connectTitle = "Connecting via Wi-Fi"
-            if let ssid = info.wifiName, !ssid.isEmpty {
-                connectDetail = "Connected to “\(ssid)”. Streaming over encrypted local Wi-Fi."
-                connectBadge = "Wi-Fi · \(ssid)"
-            } else {
-                connectDetail = "Local Wi-Fi link active. Streaming over encrypted local network."
-                connectBadge = "Wi-Fi"
-            }
-        } else {
-            connectSymbol = "display.2"
-            connectTitle = "USB-C or Wi-Fi"
-            connectDetail = "Plug in USB-C for instant response, or use the same local Wi-Fi as your Mac."
-            connectBadge = info.wifiConnected ? "USB-C · \(wifiLabel)" : "USB-C ready"
+    private func guideStepRow(number: String, text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(number)
+                .font(.wd(12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Brand.muted)
+                .frame(width: 22, height: 22)
+                .background(Brand.tileElevated, in: Circle())
+                .overlay(Circle().strokeBorder(Brand.hair, lineWidth: 1))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.wd(14.5))
+                .foregroundStyle(Brand.text)
+                .fixedSize(horizontal: false, vertical: true)
         }
-
-        return [
-            StatusCardItem(
-                symbol: connectSymbol,
-                title: connectTitle,
-                detail: connectDetail,
-                highlighted: info.stage == .connecting,
-                badge: connectBadge
-            ),
-            StatusCardItem(
-                symbol: "menubar.rectangle",
-                title: "Mac Menu Bar",
-                detail: "Open WiredDisplay in your Mac menu bar and pick USB-C, Auto, or Wi-Fi.",
-                highlighted: false,
-                badge: "USB-C · Auto · Wi-Fi"
-            ),
-            StatusCardItem(
-                symbol: "lock.shield",
-                title: "Pair Once",
-                detail: "Pair over the USB-C cable once and confirm the 6-digit code; Wi-Fi then works for that Mac. Video, audio, and input stay encrypted with AES-256-GCM.",
-                highlighted: false,
-                badge: "AES-256-GCM"
-            ),
-        ]
     }
 
     private var note: String? {
         if case .failed = info.stage { return nil }
         guard info.stage == .waitingForMac, let error = info.lastError, !error.isEmpty else { return nil }
+        // Never expose raw Keychain / OSStatus codes (e.g. -34018) on the user-facing Connect screen.
+        let lower = error.lowercased()
+        if lower.contains("keychain") || lower.contains("osstatus") || lower.contains("-34018") {
+            return nil
+        }
         return "Last session: \(error)"
     }
 }
@@ -814,7 +882,6 @@ private struct OnboardingView: View {
     let onFinish: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.wdReduceMotion) private var reduceMotion
-    @State private var appeared = false
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -861,12 +928,15 @@ private struct OnboardingView: View {
                                 .foregroundStyle(Brand.text)
                         }
 
-                        VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(Brand.iconGradient)
-                            Text("Your screen, audio, and input travel directly over your USB-C cable or encrypted local Wi-Fi (AES-256-GCM). Nothing is sent to external servers.")
-                                .font(.wd(13))
+                                .font(.system(size: 16, weight: .medium))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(isDark ? Brand.signal : Brand.blue)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text("Turn your iPad into a responsive USB-C display for your Mac.")
+                                .font(.wd(14))
                                 .lineSpacing(2)
                                 .foregroundStyle(Brand.muted)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -875,7 +945,7 @@ private struct OnboardingView: View {
                     .frame(maxWidth: wide ? 640 : 480, alignment: .leading)
 
                     Button(action: onFinish) {
-                        Text("Continue")
+                        Text("Connect to Mac")
                             .font(.wd(16, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 36)
@@ -887,15 +957,9 @@ private struct OnboardingView: View {
                 }
                 .padding(.horizontal, wide ? 48 : 28)
                 .padding(.bottom, max(geo.safeAreaInsets.bottom, 28) + 12)
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 12)
             }
         }
         .ignoresSafeArea()
-        .onAppear {
-            if reduceMotion { appeared = true }
-            else { withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) { appeared = true } }
-        }
     }
 }
 
@@ -915,28 +979,28 @@ struct WhatsNewSheet: View {
 
     private let items: [FeatureItem] = [
         FeatureItem(
-            id: "retina",
+            id: "scaling",
             symbol: "sparkles.rectangle.stack",
-            title: "Native 1:1 Retina Larger Mode",
-            detail: "Razor-sharp 1:1 Retina scanout in Larger display space with HEVC 4:4:4 10-bit and up to 120 Hz ProMotion."
+            title: "Sharper Display Sizes",
+            detail: "Five Sidecar-style sizes, with exact 1:1 pixels on iPad Pro 13-inch and 11-inch iPads."
         ),
         FeatureItem(
-            id: "camera",
-            symbol: "camera.aperture",
-            title: "Native WiredDisplay Camera",
-            detail: "Use your iPad front camera with Center Stage directly in Zoom, Meet, and FaceTime — no third-party apps required."
+            id: "consent",
+            symbol: "hand.raised",
+            title: "Camera & Microphone Stay With One Mac",
+            detail: "They work only for the Mac you turned them on for and stop when WiredDisplay leaves the screen. Files go only to the device you chose."
         ),
         FeatureItem(
-            id: "clean",
-            symbol: "eye.slash",
-            title: "Clean Display Mode & 4-Finger Tap",
-            detail: "Hide the floating Controls circle from Mac Settings for an unobstructed screen, and tap with 4 fingers anytime to open Controls."
+            id: "welcome",
+            symbol: "sparkles",
+            title: "Simpler Welcome",
+            detail: "A cleaner welcome and a single Connect screen."
         ),
         FeatureItem(
-            id: "reliability",
+            id: "steady",
             symbol: "checkmark.shield",
-            title: "Mac Host Reliability",
-            detail: "Native Audio Installer, pairing keys in the Data Protection Keychain, and reliable Touch ID in Installer.app."
+            title: "Steadier Picture & Sound",
+            detail: "Accurate 10-bit color, and the stream recovers by itself after a stall."
         )
     ]
 
@@ -1007,88 +1071,7 @@ struct WhatsNewSheet: View {
     }
 }
 
-private struct OnboardingFeatureCard: View {
-    let symbol: String
-    let title: String
-    let detail: String
-    let gradient: LinearGradient
-    let equalHeight: Bool
-    var highlighted: Bool = false
-    var badge: String? = nil
-    /// Connection state colour on the status screen (orange waiting, green connected);
-    /// nil keeps the brand blue used in onboarding.
-    var mood: BackdropMood? = nil
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let hue = mood?.primaryGlow ?? Brand.cyan
-        let accent = mood?.accent(dark: isDark) ?? Brand.signal
-        VStack(alignment: .leading, spacing: 14) {
-            // Native SF Symbol, hierarchical, in the connection state's colour (P1-173).
-            Image(systemName: symbol)
-                .font(.system(size: 24, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(accent)
-                .frame(height: 30, alignment: .leading)
-                .accessibilityHidden(true)
-                .cineSwap(symbol, glyphs: false, delay: 0.1, leave: 0.25, arrive: 0.6, alignment: .leading, reduceMotion: reduceMotion)
-
-            VStack(alignment: .leading, spacing: 6) {
-                RollingText(text: title, delay: 0.16, alignment: .topLeading) {
-                    $0
-                        .font(.wd(17, weight: .semibold))
-                        .tracking(-0.2)
-                        .foregroundStyle(Brand.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                RollingText(text: detail, delay: 0.5, alignment: .topLeading, scramble: false) {
-                    $0
-                        .font(.wd(14, weight: .regular))
-                        .lineSpacing(3)
-                        .foregroundStyle(Brand.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if equalHeight { Spacer(minLength: 4) }
-
-            if let badge, !badge.isEmpty {
-                Text(badge)
-                    .font(.wd(11.5, weight: .medium))
-                    .foregroundStyle(highlighted ? Brand.signal : Brand.soft)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        highlighted ? Brand.signal.opacity(0.14) : Brand.tileElevated,
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().strokeBorder(
-                            highlighted ? Brand.signal.opacity(0.45) : Brand.hair,
-                            lineWidth: contrast == .increased ? 1.25 : 0.5
-                        )
-                    )
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: equalHeight ? .infinity : nil, alignment: .topLeading)
-        // Liquid Glass tinted with the connection state; solid fallback for Reduce Transparency.
-        .modifier(IPadHeaderStatusGlass(tintColor: hue, cornerRadius: 22, textSurface: true))
-        .overlay {
-            if highlighted {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(Brand.signal.opacity(0.65), lineWidth: 1.25)
-            }
-        }
-    }
-}
-
-/// Shown after a while without a Mac: covers both USB-C replug and Wi-Fi mode check, with a direct Reconnect action.
+/// Shown after waiting without a Mac or when the user opens connection help.
 private struct ReplugHint: View {
     var onReconnect: () -> Void = {}
     var mood: BackdropMood = .waiting
@@ -1099,24 +1082,24 @@ private struct ReplugHint: View {
         let isDark = colorScheme == .dark
         HStack(alignment: .center, spacing: 14) {
             Image(systemName: "cable.connector")
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: 20, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(mood.accent(dark: isDark))
-                .frame(width: 30)
+                .frame(width: 28)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("Not connecting yet?")
                     .font(.wd(14, weight: .semibold))
                     .foregroundStyle(Brand.text)
-                Text("Replug USB-C, or pick Auto/Wi-Fi in the Mac menu bar.")
+                Text("Make sure you are using a USB-C data cable and WiredDisplay is open on your Mac.")
                     .font(.wd(13))
                     .foregroundStyle(Brand.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             Button(action: onReconnect) {
-                Label("Reconnect", systemImage: "arrow.clockwise")
+                Label("Try Again", systemImage: "arrow.clockwise")
                     .font(.wd(13, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
@@ -1163,19 +1146,19 @@ struct PairingScreen: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 26) {
-                IconTile(symbol: "lock.shield.fill", size: 84)
+                IconTile(symbol: "lock.shield.fill", size: 64)
                 VStack(spacing: 8) {
                     Text("Pair with \(macName.isEmpty ? "this Mac" : "“\(macName)”")?")
-                        .font(.wd(30, weight: .bold, design: .rounded))
+                        .font(.wd(28, weight: .bold, design: .rounded))
                         .foregroundStyle(Brand.text)
                         .multilineTextAlignment(.center)
-                    Text("Check that the WiredDisplay menu on the Mac shows the same code.")
+                    Text("Check that this code matches on your Mac, then tap Pair.")
                         .font(.body)
                         .foregroundStyle(Brand.muted)
                         .multilineTextAlignment(.center)
                 }
                 CodeView(code: code)
-                Label("A paired Mac shows its screen here and receives this iPad’s touch, keyboard and microphone input.",
+                Label("Touch and keyboard input stay off until you turn them on.",
                       systemImage: "info.circle")
                     .font(.footnote)
                     .foregroundStyle(Brand.muted)
@@ -1183,13 +1166,24 @@ struct PairingScreen: View {
                     .frame(maxWidth: 440)
                 HStack(spacing: 14) {
                     Button { answer(false) } label: {
-                        Text("Don’t Pair").foregroundStyle(Brand.text).frame(maxWidth: .infinity)
+                        Text("Don’t Pair")
+                            .font(.wd(15, weight: .medium))
+                            .foregroundStyle(Brand.text)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .wdGlassCapsule(interactive: true, fallbackFill: Brand.tileElevated, fallbackStroke: Brand.hair)
                     }
-                    .buttonStyle(FilledButtonStyle(fill: Brand.tileElevated))
+                    .buttonStyle(PressedScaleButtonStyle())
+                    .hoverEffect(.lift)
+
                     Button { answer(true) } label: {
-                        Text("Pair").fontWeight(.semibold).foregroundStyle(.white).frame(maxWidth: .infinity)
+                        Text("Pair")
+                            .font(.wd(15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .wdGlassCapsule(tint: Brand.blue, interactive: true, fallbackFill: Brand.blue, fallbackStroke: .clear)
                     }
-                    .buttonStyle(FilledButtonStyle(fill: Brand.action))
+                    .buttonStyle(PressedScaleButtonStyle())
+                    .hoverEffect(.lift)
                     .keyboardShortcut(.defaultAction)
                 }
                 .frame(maxWidth: 440)
@@ -1245,10 +1239,62 @@ struct SessionSummary: Equatable {
     var lastError: String? = nil
 }
 
+enum MacAvailabilityBadge: Equatable, Sendable {
+    case connected(String)
+    case available(String)
+    case notDetected
+
+    var label: String {
+        switch self {
+        case .connected: return "Connected"
+        case .available: return "Available"
+        case .notDetected: return "Not detected"
+        }
+    }
+
+    var transportLabel: String? {
+        switch self {
+        case .connected(let t), .available(let t): return t
+        case .notDetected: return nil
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .connected: return "checkmark.circle.fill"
+        case .available: return "wifi"
+        case .notDetected: return "circle.dashed"
+        }
+    }
+}
+
 struct PairedMacRow: Identifiable, Equatable {
     var id: String { fingerprint }
     var name: String
     var fingerprint: String
+    var model: String? = nil
+    var disambiguator: String? = nil
+    var availability: MacAvailabilityBadge = .notDetected
+}
+
+struct MultiMacState: Equatable {
+    var pairedMacs: [PairedMacRow] = []
+    var connectedFingerprint: String? = nil
+    var targetFingerprint: String? = nil
+    var fallbackFingerprint: String? = nil
+    var isPairingNewMac: Bool = false
+    var switchTimedOut: Bool = false
+    var pairRedirectFingerprint: String? = nil
+    var removeMacError: String? = nil
+}
+
+struct MultiMacActions {
+    var onSelectMac: (String) -> Void = { _ in }
+    var onConnectNewMac: () -> Void = {}
+    var onCancel: () -> Void = {}
+    var onRemoveMac: (String) -> Void = { _ in }
+    var onRenameMac: (String, String) -> Void = { _, _ in }
+    var onDismissRemoveError: () -> Void = {}
 }
 
 /// What this iPad reports to the Mac (D-031), shown under "This iPad".
@@ -1353,6 +1399,9 @@ struct ControlsContent: View {
     @Binding var speaker: Bool
     @Binding var microphone: Bool
     @Binding var camera: Bool
+    /// On, waiting for a Mac to connect (P-057). The switch shows on so it can be turned off.
+    var microphonePending = false
+    var cameraPending = false
     @Binding var cameraCenterStage: Bool
     var cameraCenterStageSupported: Bool = false
     @Binding var macVolume: Double
@@ -1370,12 +1419,16 @@ struct ControlsContent: View {
     var sleepMac: () -> Void = {}
     let pairedMacs: [PairedMacRow]
     let forgetPaired: () -> Void
+    var onSelectMac: ((String) -> Void)? = nil
+    var onConnectNewMac: (() -> Void)? = nil
     var onBiometricKeyChanged: ([UInt8]) -> Void = { _ in }
     var fileTransferStatus: String? = nil
     var fileTransferProgress: Double? = nil
     var lastReceivedFileURL: URL? = nil
-    var onSendFile: (URL) -> Void = { _ in }
-    var onSendTempFile: (URL, String) -> Void = { _, _ in }
+    var onSendFile: (URL, RecipientBinding) -> Void = { _, _ in }
+    var onSendTempFile: (URL, String, RecipientBinding) -> Void = { _, _, _ in }
+    /// Fingerprint of the Mac connected now; recorded when a picker opens (CR-038).
+    var currentMac: () -> String? = { nil }
     var onFileError: (String) -> Void = { _ in }
     let reconnect: () -> Void
     var close: () -> Void = {}
@@ -1394,6 +1447,9 @@ struct ControlsContent: View {
     @State private var showShortcuts = false
     @State private var showFileImporter = false
     @State private var selectedPhoto: PhotosPickerItem? = nil
+    @State private var showPhotoPicker = false
+    /// The Mac a picker was opened for; the file goes only there (CR-038).
+    @State private var pickerRecipient = RecipientBinding(expected: nil)
     @State private var biometricFingerprint: String? = BiometricAuthKey.publicKey().map(BiometricAuthKey.fingerprint(of:))
     @State private var biometricError: String? = nil
 
@@ -1544,6 +1600,93 @@ struct ControlsContent: View {
 
     private var displayTab: some View {
         Group {
+            if !pairedMacs.isEmpty, let onSelectMac {
+                card("Switch Mac") {
+                    VStack(spacing: 8) {
+                        ForEach(pairedMacs) { mac in
+                            let isConnected: Bool = {
+                                if case .connected = mac.availability { return true }
+                                return false
+                            }()
+                            Button {
+                                close()
+                                onSelectMac(mac.fingerprint)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Group {
+                                        if let emoji = MacCardStyleStore.shared.resolvedEmoji(for: mac) {
+                                            Text(emoji)
+                                                .font(.system(size: 20))
+                                        } else {
+                                            Image(systemName: MacCardStyleStore.shared.resolvedIcon(for: mac).rawValue)
+                                                .font(.system(size: 18, weight: .semibold))
+                                                .foregroundStyle(isConnected ? Brand.blue : Brand.text)
+                                        }
+                                    }
+                                    .frame(width: 38, height: 38)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                .fill(isConnected ? Brand.blue.opacity(0.14) : Color.primary.opacity(0.06))
+                                        )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(mac.name)
+                                            .font(.wd(15, weight: .semibold))
+                                            .foregroundStyle(Brand.text)
+                                            .lineLimit(1)
+                                        HStack(spacing: 5) {
+                                            Image(systemName: mac.availability.symbol)
+                                                .font(.system(size: 11, weight: .semibold))
+                                            let subtitleParts: [String] = [
+                                                mac.disambiguator,
+                                                mac.availability.transportLabel ?? mac.availability.label
+                                            ].compactMap { $0 }
+                                            Text(subtitleParts.joined(separator: " · "))
+                                                .font(.wd(12, weight: .medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(isConnected ? Color(red: 0.08, green: 0.50, blue: 0.22) : Brand.secondaryText)
+                                    }
+                                    Spacer(minLength: 8)
+                                    if isConnected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.22))
+                                    } else {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(Brand.secondaryText)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 54)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(isConnected ? Brand.blue.opacity(0.08) : Color.primary.opacity(0.035))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(mac.name), \(mac.availability.label)")
+                        }
+                        if let onConnectNewMac {
+                            Button {
+                                close()
+                                onConnectNewMac()
+                            } label: {
+                                Label("Connect a New Mac", systemImage: "plus")
+                                    .font(.wd(14, weight: .semibold))
+                                    .foregroundStyle(Brand.blue)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Brand.blue.opacity(0.09))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
             if let size = summary.logicalSize {
                 card {
                     InfoRow(symbol: "rectangle.on.rectangle", title: "Looks like \(size)", value: nil)
@@ -1560,6 +1703,7 @@ struct ControlsContent: View {
             }
             card("Display Space") {
                 Picker("Display Space", selection: $displaySpace) {
+                    Text("Largest").tag(4)
                     Text("Larger").tag(3)
                     Text("Default").tag(0)
                     Text("More").tag(1)
@@ -1694,7 +1838,13 @@ struct ControlsContent: View {
                 Divider().overlay(panelDivider)
                 ToggleRow(symbol: "mic.fill", title: "iPad microphone to Mac",
                           detail: "Uses echo cancellation while active.", isOn: $microphone)
-                if microphone {
+                if microphonePending {
+                    Label("Starts when a Mac connects. Turn it on again after switching Mac or leaving the app.",
+                          systemImage: "hourglass")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Brand.secondaryText)
+                        .padding(.leading, 34)
+                } else if microphone {
                     Label("Mic on: select “iPad Microphone” in macOS Sound settings", systemImage: "waveform")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Brand.secondaryText)
@@ -1722,7 +1872,13 @@ struct ControlsContent: View {
             card("iPad Camera") {
                 ToggleRow(symbol: "video.fill", title: "iPad camera to Mac",
                           detail: "Sends front camera (1080p) as a Mac webcam.", isOn: $camera)
-                if camera {
+                if cameraPending {
+                    Label("Starts when a Mac connects. Turn it on again after switching Mac or leaving the app.",
+                          systemImage: "hourglass")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Brand.secondaryText)
+                        .padding(.leading, 34)
+                } else if camera {
                     // The iPad cannot see whether the Mac receives frames, so this is an instruction, not "Live" (audit 2026-11-29 #5).
                     Label("Camera on: select “WiredDisplay Camera” in your Mac video app", systemImage: "camera.metering.center.weighted")
                         .font(.caption.weight(.medium))
@@ -1878,7 +2034,10 @@ struct ControlsContent: View {
         Group {
             card("Send to Mac") {
                 HStack(spacing: 10) {
-                    Button { showFileImporter = true } label: {
+                    Button {
+                        pickerRecipient = RecipientBinding(expected: currentMac())
+                        showFileImporter = true
+                    } label: {
                         Label("File…", systemImage: "doc.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isDark ? Color.white : Brand.deepBlue)
@@ -1892,11 +2051,14 @@ struct ControlsContent: View {
                     .opacity(summary.streaming ? 1 : 0.45)
                     .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
                         if case .success(let url) = result {
-                            onSendFile(url)
+                            onSendFile(url, pickerRecipient)
                         }
                     }
 
-                    PhotosPicker(selection: $selectedPhoto, matching: .any(of: [.images, .videos])) {
+                    Button {
+                        pickerRecipient = RecipientBinding(expected: currentMac())
+                        showPhotoPicker = true
+                    } label: {
                         Label("Photos…", systemImage: "photo.on.rectangle.angled")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isDark ? Color.white : Brand.deepBlue)
@@ -1908,8 +2070,11 @@ struct ControlsContent: View {
                     .buttonStyle(PressedScaleButtonStyle())
                     .disabled(!summary.streaming)
                     .opacity(summary.streaming ? 1 : 0.45)
+                    .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhoto,
+                                  matching: .any(of: [.images, .videos]))
                     .onChange(of: selectedPhoto) { _, item in
                         guard let item else { return }
+                        let recipient = pickerRecipient
                         Task {
                             defer { selectedPhoto = nil }
                             do {
@@ -1926,7 +2091,7 @@ struct ControlsContent: View {
                                     .replacingOccurrences(of: "Z", with: "")
                                 let isVideo = item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
                                 let prefix = isVideo ? "Video" : "Photo"
-                                onSendTempFile(picked.url, "\(prefix)-\(stamp).\(ext)")
+                                onSendTempFile(picked.url, "\(prefix)-\(stamp).\(ext)", recipient)
                             } catch {
                                 onFileError(error.localizedDescription)
                             }
@@ -3170,7 +3335,7 @@ struct RollingText<Label: View>: View {
     }
 
     /// How long a settled letter takes to land (its small drop, its light coming up).
-    static var landing: Double { 0.24 }
+    nonisolated static var landing: Double { 0.24 }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var current: String?
@@ -3379,7 +3544,7 @@ struct RollingText<Label: View>: View {
     }
 
     /// The landing drop, in points: down 1.8 pt and back over `landing` seconds.
-    static func drop(_ age: Double) -> Double {
+    nonisolated static func drop(_ age: Double) -> Double {
         let k = min(max(age / landing, 0), 1)
         return 1.8 * sin(.pi * k) * (1 - k * 0.5)
     }
@@ -3523,5 +3688,1437 @@ struct BoardRenderer: TextRenderer {
                 c.draw(run)
             }
         }
+    }
+}
+
+
+// MARK: - K-026 Multi-Mac Orbital Liquid Glass Deck (Superdesign v22)
+
+enum MacGlassTint: String, CaseIterable, Identifiable, Codable, Sendable {
+    case ocean, teal, mint, lime, amber, sunset, coral, ruby, indigo, slate
+    var id: String { rawValue }
+
+    var label: String { rawValue.capitalized }
+
+    var primaryBloom: Color {
+        switch self {
+        case .ocean:  return Color(red: 0.00, green: 0.53, blue: 0.91)
+        case .teal:   return Color(red: 0.08, green: 0.72, blue: 0.65)
+        case .mint:   return Color(red: 0.06, green: 0.73, blue: 0.51)
+        case .lime:   return Color(red: 0.52, green: 0.80, blue: 0.09)
+        case .amber:  return Color(red: 0.96, green: 0.62, blue: 0.04)
+        case .sunset: return Color(red: 0.98, green: 0.45, blue: 0.09)
+        case .coral:  return Color(red: 0.96, green: 0.25, blue: 0.37)
+        case .ruby:   return Color(red: 0.86, green: 0.15, blue: 0.15)
+        case .indigo: return Color(red: 0.15, green: 0.39, blue: 0.92)
+        case .slate:  return Color(red: 0.31, green: 0.36, blue: 0.43)
+        }
+    }
+
+    var secondaryBloom: Color {
+        switch self {
+        case .ocean:  return Color(red: 0.22, green: 0.78, blue: 1.00)
+        case .teal:   return Color(red: 0.02, green: 0.71, blue: 0.83)
+        case .mint:   return Color(red: 0.20, green: 0.83, blue: 0.60)
+        case .lime:   return Color(red: 0.29, green: 0.87, blue: 0.50)
+        case .amber:  return Color(red: 0.98, green: 0.75, blue: 0.14)
+        case .sunset: return Color(red: 0.98, green: 0.57, blue: 0.24)
+        case .coral:  return Color(red: 0.98, green: 0.57, blue: 0.24)
+        case .ruby:   return Color(red: 0.96, green: 0.25, blue: 0.37)
+        case .indigo: return Color(red: 0.05, green: 0.65, blue: 0.91)
+        case .slate:  return Color(red: 0.58, green: 0.64, blue: 0.72)
+        }
+    }
+
+    var swatchGradient: LinearGradient {
+        LinearGradient(colors: [secondaryBloom, primaryBloom], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+enum MacCardIcon: String, CaseIterable, Identifiable, Codable, Sendable {
+    case macbook = "macbook.gen2"
+    case macMini = "macmini.fill"
+    case macStudio = "macstudio.fill"
+    case imac = "desktopcomputer"
+    case server = "server.rack"
+    case home = "house.fill"
+    case work = "briefcase.fill"
+    case studio = "slider.horizontal.3"
+
+    var id: String { rawValue }
+    var accessibilityName: String {
+        switch self {
+        case .macbook: return "MacBook"
+        case .macMini: return "Mac mini"
+        case .macStudio: return "Mac Studio"
+        case .imac: return "Desktop Mac"
+        case .server: return "Server"
+        case .home: return "Home"
+        case .work: return "Work"
+        case .studio: return "Studio"
+        }
+    }
+}
+
+struct MacCardStyle: Codable, Equatable, Sendable {
+    var tint: MacGlassTint
+    var icon: MacCardIcon
+    /// Optional custom RGB hex from the native iPadOS Color Wheel (e.g. "#2B9CFF").
+    var customColorHex: String? = nil
+    /// Optional custom emoji chosen by the user (overrides SF Symbol when non-empty).
+    var customEmoji: String? = nil
+}
+
+/// Resolved optical bloom colors for a Mac card (from either a curated preset or the native Color Wheel).
+struct ResolvedCardColors: Equatable, Sendable {
+    let primary: Color
+    let secondary: Color
+}
+
+/// Local per-Mac visual customization store (keyed by peer fingerprint in UserDefaults).
+@MainActor @Observable
+final class MacCardStyleStore {
+    static let shared = MacCardStyleStore()
+    private static let defaultsKey = "wd.macCardStyles.v1"
+    private(set) var styles: [String: MacCardStyle] = [:]
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+           let decoded = try? JSONDecoder().decode([String: MacCardStyle].self, from: data) {
+            styles = decoded
+        }
+    }
+
+    func resolvedTint(for mac: PairedMacRow) -> MacGlassTint {
+        if let saved = styles[mac.fingerprint] { return saved.tint }
+        switch mac.availability {
+        case .connected: return .ocean
+        case .available: return .amber
+        case .notDetected: return .slate
+        }
+    }
+
+    func customColorHex(for mac: PairedMacRow) -> String? {
+        styles[mac.fingerprint]?.customColorHex
+    }
+
+    func resolvedColors(for mac: PairedMacRow) -> ResolvedCardColors {
+        if let hex = styles[mac.fingerprint]?.customColorHex, let rgb = Self.parseHex(hex) {
+            let primary = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+            // Soft harmonized secondary bloom (slightly lighter/warmer highlight for authentic infused glass)
+            let secondary = Color(
+                red: min(1.0, rgb.r * 0.82 + 0.18),
+                green: min(1.0, rgb.g * 0.86 + 0.14),
+                blue: min(1.0, rgb.b * 0.90 + 0.10)
+            )
+            return ResolvedCardColors(primary: primary, secondary: secondary)
+        }
+        let tint = resolvedTint(for: mac)
+        return ResolvedCardColors(primary: tint.primaryBloom, secondary: tint.secondaryBloom)
+    }
+
+    func resolvedIcon(for mac: PairedMacRow) -> MacCardIcon {
+        if let saved = styles[mac.fingerprint] { return saved.icon }
+        let hay = "\(mac.name) \(mac.model ?? "")".lowercased()
+        if hay.contains("mini") { return .macMini }
+        if hay.contains("studio") { return .macStudio }
+        if hay.contains("imac") || hay.contains("pro desktop") { return .imac }
+        return .macbook
+    }
+
+    func resolvedEmoji(for mac: PairedMacRow) -> String? {
+        guard let raw = styles[mac.fingerprint]?.customEmoji?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return String(raw.prefix(1))
+    }
+
+    func setTint(_ tint: MacGlassTint, for mac: PairedMacRow) {
+        var current = styles[mac.fingerprint] ?? MacCardStyle(tint: resolvedTint(for: mac), icon: resolvedIcon(for: mac))
+        current.tint = tint
+        current.customColorHex = nil
+        styles[mac.fingerprint] = current
+        persist()
+    }
+
+    func setCustomColor(_ color: Color, for mac: PairedMacRow) {
+        let ui = UIColor(color)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else { return }
+        let hex = String(format: "#%02X%02X%02X", Int(round(min(max(r, 0), 1) * 255)),
+                         Int(round(min(max(g, 0), 1) * 255)),
+                         Int(round(min(max(b, 0), 1) * 255)))
+        var current = styles[mac.fingerprint] ?? MacCardStyle(tint: resolvedTint(for: mac), icon: resolvedIcon(for: mac))
+        current.customColorHex = hex
+        styles[mac.fingerprint] = current
+        persist()
+    }
+
+    func setIcon(_ icon: MacCardIcon, for mac: PairedMacRow) {
+        var current = styles[mac.fingerprint] ?? MacCardStyle(tint: resolvedTint(for: mac), icon: resolvedIcon(for: mac))
+        current.icon = icon
+        current.customEmoji = nil
+        styles[mac.fingerprint] = current
+        persist()
+    }
+
+    func setEmoji(_ emoji: String?, for mac: PairedMacRow) {
+        var current = styles[mac.fingerprint] ?? MacCardStyle(tint: resolvedTint(for: mac), icon: resolvedIcon(for: mac))
+        if let cleaned = emoji?.trimmingCharacters(in: .whitespacesAndNewlines), let first = cleaned.first {
+            current.customEmoji = String(first)
+        } else {
+            current.customEmoji = nil
+        }
+        styles[mac.fingerprint] = current
+        persist()
+    }
+
+    func remove(fingerprint: String) {
+        guard styles.removeValue(forKey: fingerprint) != nil else { return }
+        persist()
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(styles) else { return }
+        UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+    }
+
+    private static func parseHex(_ hex: String) -> (r: Double, g: Double, b: Double)? {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard cleaned.count == 6, let val = UInt64(cleaned, radix: 16) else { return nil }
+        return (
+            r: Double((val >> 16) & 0xFF) / 255.0,
+            g: Double((val >> 8) & 0xFF) / 255.0,
+            b: Double(val & 0xFF) / 255.0
+        )
+    }
+}
+
+/// Full-bleed iPadOS 27 360-degree Orbital Liquid Glass Mac Deck (Superdesign v22 locked spec).
+struct MacDeckView: View {
+    var statusStage: StatusInfo.Stage = .waitingForMac
+    let multiMac: MultiMacState
+    let actions: MultiMacActions
+    var departing: Bool = false
+    var onHeroIconCenter: (CGPoint) -> Void = { _ in }
+    var onShowWelcome: () -> Void = {}
+    var onShowWhatsNew: () -> Void = {}
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.wdReduceMotion) private var reduceMotion
+    @Environment(\.wdFocusPull) private var focusPull
+    @State private var orbitStep: Int = 0
+    @State private var dragOffset: CGFloat = 0
+    @State private var customizingMac: PairedMacRow? = nil
+    @State private var confirmingRemoveMac: PairedMacRow? = nil
+    @State private var heroCenter: CGPoint? = nil
+    /// Keeps the connecting sheet visible through the orange -> green icon & WarpTunnel departure.
+    @State private var activeConnectingFingerprint: String? = nil
+
+    private var styleStore: MacCardStyleStore { MacCardStyleStore.shared }
+    private var isDark: Bool { colorScheme == .dark }
+
+    private enum DeckItem: Identifiable, Equatable {
+        case mac(PairedMacRow)
+        case addNew
+
+        var id: String {
+            switch self {
+            case .mac(let row): return row.fingerprint
+            case .addNew: return "__connect_new_mac__"
+            }
+        }
+    }
+
+    private var deckItems: [DeckItem] {
+        multiMac.pairedMacs.map { .mac($0) } + [.addNew]
+    }
+
+    private var activeIndex: Int {
+        let n = max(deckItems.count, 1)
+        return ((orbitStep % n) + n) % n
+    }
+
+    private var activeItem: DeckItem {
+        deckItems[activeIndex]
+    }
+
+    private var isShowingStackedSheet: Bool {
+        if multiMac.isPairingNewMac { return true }
+        if multiMac.targetFingerprint != nil && multiMac.connectedFingerprint != multiMac.targetFingerprint {
+            return true
+        }
+        // Only show the connecting sheet automatically in 1-Mac `.auto` mode or once actually connected/departing.
+        // In multi-Mac `.idle` mode, background host probes never flash the Connecting sheet.
+        if statusStage == .connected || departing {
+            return true
+        }
+        if multiMac.pairedMacs.count <= 1 && statusStage == .connecting {
+            return true
+        }
+        return false
+    }
+
+    private var sheetStatusAsset: String {
+        if multiMac.switchTimedOut { return "StatusIconNoConnection" }
+        if statusStage == .connected || departing { return "StatusIconConnected" }
+        return "StatusIconWaiting"
+    }
+
+    private var sheetStatusShadow: Color {
+        if multiMac.switchTimedOut { return Color.black.opacity(0.24) }
+        if statusStage == .connected || departing { return Color(red: 0.44, green: 0.78, blue: 0.16).opacity(0.36) }
+        return Color.orange.opacity(0.28)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            let cardW: CGFloat = isLandscape ? 324 : 296
+            let cardH: CGFloat = isLandscape ? 396 : 408
+            let orbitRX: CGFloat = isLandscape ? 272 : 224
+            let orbitRY: CGFloat = 18
+            let sheetInset: CGFloat = isLandscape ? 24 : 20
+
+            let hideDeckBackdropForWarp = departing || focusPull || statusStage == .connected
+
+            ZStack {
+                // Full edge-to-edge directional Ocean-Cobalt Light / Deep Studio Dark canvas.
+                // Fades out cleanly when Connected/WarpTunnel runs so the existing Backdrop & WarpTunnel
+                // behind StatusScreen shine through 1:1 identically to the original app!
+                deckBackdrop
+                    .ignoresSafeArea()
+                    .opacity(hideDeckBackdropForWarp ? 0 : 1)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: hideDeckBackdropForWarp)
+
+                // Home screen canvas (recedes softly when stacked sheet is open; hides during warp departure)
+                ZStack {
+                    VStack(spacing: 0) {
+                        // Top bar: larger upright WiredDisplay icon + brand title (level with top-right Controls)
+                        HStack(alignment: .center, spacing: 12) {
+                            IconTile(size: 44)
+                            Text("WiredDisplay")
+                                .font(.wd(19, weight: .semibold))
+                                .tracking(-0.3)
+                                .foregroundStyle(Brand.text)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.top, 14)
+
+                        Spacer(minLength: 8)
+
+                        // Centered Hero Composition
+                        VStack(spacing: 0) {
+                            VStack(spacing: 4) {
+                                Text("Your Macs")
+                                    .font(.wd(34, weight: .bold))
+                                    .tracking(-0.7)
+                                    .foregroundStyle(Brand.text)
+                                Text("Choose a Mac to display on this iPad.")
+                                    .font(.wd(15, weight: .regular))
+                                    .foregroundStyle(Brand.soft)
+                            }
+                            .padding(.bottom, 22)
+                            .departs(departing, toward: heroCenter, order: 3)
+
+                            // 360-Degree Continuous Orbital Deck
+                            orbitalStage(cardW: cardW, cardH: cardH, orbitRX: orbitRX, orbitRY: orbitRY)
+                                .frame(height: cardH + 16)
+
+                            // Primary Contextual Capsule CTA directly beneath the active card
+                            primaryCTA
+                                .padding(.top, 20)
+                                .departs(departing, toward: heroCenter, order: 2)
+
+                            if isLandscape {
+                                pageControl
+                                    .padding(.top, 6)
+                                    .departs(departing, toward: heroCenter, order: 1)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if !isLandscape {
+                            pageControl
+                                .padding(.bottom, 26)
+                                .departs(departing, toward: heroCenter, order: 1)
+                        }
+                    }
+
+                    // Bottom-left Welcome Guide & What's New circular Liquid Glass icon buttons (44x44pt)
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 10) {
+                            Button(action: onShowWelcome) {
+                                Image(systemName: "book")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Brand.text)
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(isDark ? Color(red: 0.10, green: 0.13, blue: 0.18).opacity(0.86) : .white.opacity(0.84)))
+                                    .overlay(Circle().strokeBorder(Brand.hair, lineWidth: 1))
+                                    .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.08), radius: 10, y: 4)
+                            }
+                            .buttonStyle(PressedScaleButtonStyle())
+                            .accessibilityLabel("Welcome Guide")
+
+                            Button(action: onShowWhatsNew) {
+                                Image(systemName: "newspaper")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(Brand.text)
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(isDark ? Color(red: 0.10, green: 0.13, blue: 0.18).opacity(0.86) : .white.opacity(0.84)))
+                                    .overlay(Circle().strokeBorder(Brand.hair, lineWidth: 1))
+                                    .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.08), radius: 10, y: 4)
+                            }
+                            .buttonStyle(PressedScaleButtonStyle())
+                            .accessibilityLabel("What's New")
+
+                            Spacer()
+                        }
+                        .padding(.leading, 24)
+                        .padding(.bottom, 24)
+                    }
+                    .departs(departing, toward: heroCenter, order: 1)
+                }
+                .scaleEffect(isShowingStackedSheet ? 0.955 : 1.0)
+                .opacity(hideDeckBackdropForWarp ? 0 : (isShowingStackedSheet ? 0.48 : 1.0))
+                .blur(radius: isShowingStackedSheet ? 6 : 0)
+                .allowsHitTesting(!isShowingStackedSheet)
+                .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.48, dampingFraction: 0.88), value: isShowingStackedSheet)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: hideDeckBackdropForWarp)
+
+                // Stacked Rounded Liquid Glass Sheet (ONLY when a card is tapped for Connecting or Connect a New Mac)
+                if isShowingStackedSheet {
+                    stackedActionSheet(isLandscape: isLandscape)
+                        .padding(sheetInset)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .asymmetric(
+                                    insertion: .scale(scale: 0.84).combined(with: .opacity),
+                                    removal: .scale(scale: 0.84).combined(with: .opacity)
+                                )
+                        )
+                        .zIndex(50)
+                }
+                // Bottom-anchored Liquid Glass Customize Card tray (stays at the bottom so the Mac card stays visible live!)
+                if let editingMac = customizingMac {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.88)) {
+                                customizingMac = nil
+                            }
+                        }
+                        .zIndex(58)
+
+                    VStack {
+                        Spacer()
+                        MacCustomizeSheet(
+                            mac: multiMac.pairedMacs.first(where: { $0.fingerprint == editingMac.fingerprint }) ?? editingMac,
+                            onRename: { newName in
+                                actions.onRenameMac(editingMac.fingerprint, newName)
+                            },
+                            onClose: {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.88)) {
+                                    customizingMac = nil
+                                }
+                            },
+                            onRequestRemove: {
+                                let target = editingMac
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
+                                    customizingMac = nil
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                                    confirmingRemoveMac = target
+                                }
+                            }
+                        )
+                        .frame(maxWidth: 520)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                    }
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(60)
+                }
+            }
+            .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.46, dampingFraction: 0.86), value: isShowingStackedSheet)
+            .animation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.38, dampingFraction: 0.88), value: customizingMac != nil)
+        }
+        .alert(
+            "Remove \(confirmingRemoveMac?.name ?? "Mac")?",
+            isPresented: Binding(
+                get: { confirmingRemoveMac != nil },
+                set: { if !$0 { confirmingRemoveMac = nil } }
+            ),
+            presenting: confirmingRemoveMac
+        ) { mac in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                actions.onRemoveMac(mac.fingerprint)
+            }
+        } message: { _ in
+            Text("You will need a USB-C cable to pair this Mac again. Your other saved Macs stay intact.")
+        }
+        .alert(
+            "Couldn't Remove Mac",
+            isPresented: Binding(
+                get: { multiMac.removeMacError != nil },
+                set: { if !$0 { actions.onDismissRemoveError() } }
+            )
+        ) {
+            Button("OK", role: .cancel) { actions.onDismissRemoveError() }
+        } message: {
+            Text(multiMac.removeMacError ?? "Please try again.")
+        }
+        .onChange(of: multiMac.pairedMacs.count) { _, _ in
+            if activeIndex >= deckItems.count {
+                orbitStep = 0
+            }
+        }
+        .onChange(of: multiMac.targetFingerprint) { _, newFP in
+            if let newFP {
+                activeConnectingFingerprint = newFP
+            } else if !departing && statusStage != .connected {
+                activeConnectingFingerprint = nil
+            }
+        }
+        .onChange(of: statusStage) { _, stage in
+            if stage == .waitingForMac && multiMac.targetFingerprint == nil && !departing {
+                activeConnectingFingerprint = nil
+            }
+        }
+        .onChange(of: departing) { _, isDeparting in
+            if !isDeparting && statusStage != .connected && multiMac.targetFingerprint == nil {
+                activeConnectingFingerprint = nil
+            }
+        }
+    }
+
+    // MARK: - Backdrop (Directional Ocean-Cobalt Light / Studio Dark)
+
+    private var deckBackdrop: some View {
+        ZStack {
+            if isDark {
+                LinearGradient(
+                    colors: [Color(red: 0.043, green: 0.071, blue: 0.125), Color(red: 0.027, green: 0.039, blue: 0.063)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                RadialGradient(colors: [Brand.cyan.opacity(0.16), .clear], center: .topLeading, startRadius: 20, endRadius: 520)
+                RadialGradient(colors: [Brand.blue.opacity(0.18), .clear], center: .bottomTrailing, startRadius: 20, endRadius: 520)
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.788, green: 0.843, blue: 0.918),
+                        Color(red: 0.722, green: 0.784, blue: 0.871),
+                        Color(red: 0.651, green: 0.729, blue: 0.835)
+                    ],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                RadialGradient(colors: [Color(red: 0.00, green: 0.43, blue: 0.82).opacity(0.28), .clear], center: .topLeading, startRadius: 10, endRadius: 560)
+                RadialGradient(colors: [Color(red: 0.05, green: 0.22, blue: 0.48).opacity(0.24), .clear], center: .bottomTrailing, startRadius: 10, endRadius: 540)
+                RadialGradient(colors: [Color.white.opacity(0.36), .clear], center: .center, startRadius: 20, endRadius: 420)
+            }
+        }
+    }
+
+    // MARK: - 360 Orbital Stage
+
+    private func orbitalStage(cardW: CGFloat, cardH: CGFloat, orbitRX: CGFloat, orbitRY: CGFloat) -> some View {
+        let items = deckItems
+        let total = max(items.count, 1)
+
+        return GeometryReader { stageGeo in
+            let midX = stageGeo.size.width / 2
+            let midY = stageGeo.size.height / 2
+
+            ZStack {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    let angleDeg = Double(idx - orbitStep) * (360.0 / Double(total)) + Double(dragOffset / 5.0)
+                    let rad = angleDeg * .pi / 180.0
+                    let x = total == 1 ? 0 : CGFloat(sin(rad)) * orbitRX
+                    let depth = total == 1 ? 1.0 : cos(rad)
+                    let y = CGFloat(1.0 - depth) * (orbitRY * 0.45)
+                    let scale = CGFloat(0.62 + ((depth + 1.0) / 2.0) * 0.38)
+                    let opacity: Double = depth > 0.5 ? 1.0 : (depth > -0.4 ? 0.86 : 0.40)
+                    let zIndex = (depth + 1.0) * 15.0 + 5.0
+                    let isFlank = depth <= 0.5
+                    let outwardNudge: CGFloat = isFlank ? (x < -20 ? -18 : (x > 20 ? 18 : 0)) : 0
+
+                    deckCardView(item: item, isFlank: isFlank, outwardNudge: outwardNudge, isCenter: idx == activeIndex)
+                        .frame(width: cardW, height: cardH)
+                        .scaleEffect(scale)
+                        .frame(width: cardW * scale, height: cardH * scale)
+                        .contentShape(RoundedRectangle(cornerRadius: 40 * scale, style: .continuous))
+                        .onTapGesture {
+                            if idx == activeIndex {
+                                activateItem(item)
+                            } else {
+                                orbitTo(index: idx)
+                            }
+                        }
+                        .position(x: midX + x, y: midY + y)
+                        .opacity(opacity)
+                        .blur(radius: depth < -0.4 ? 1.5 : 0)
+                        .zIndex(zIndex)
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        dragOffset = value.translation.width * 0.52
+                    }
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.86)) {
+                            dragOffset = 0
+                            if abs(dx) > 32 || abs(predicted) > 90 {
+                                orbitStep += ((dx != 0 ? dx : predicted) < 0 ? 1 : -1)
+                            }
+                        }
+                    }
+            )
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAdjustableAction { direction in
+            withAnimation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84)) {
+                switch direction {
+                case .increment: orbitStep += 1
+                case .decrement: orbitStep -= 1
+                @unknown default: break
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func deckCardView(item: DeckItem, isFlank: Bool, outwardNudge: CGFloat, isCenter: Bool) -> some View {
+        switch item {
+        case .mac(let mac):
+            let colors = styleStore.resolvedColors(for: mac)
+            let icon = styleStore.resolvedIcon(for: mac)
+            let customEmoji = styleStore.resolvedEmoji(for: mac)
+            let detailParts: [String] = [mac.disambiguator, mac.availability.transportLabel].compactMap { $0 }
+
+            ZStack {
+                infusedGlassBackground(colors: colors)
+
+                // Hardware icon (or custom Emoji) + Mac name mathematically centered inside the card
+                VStack(spacing: 0) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(colors.primary.opacity(isDark ? 0.18 : 0.11))
+                            .frame(width: 82, height: 82)
+                        if let customEmoji {
+                            Text(customEmoji)
+                                .font(.system(size: 40))
+                        } else {
+                            Image(systemName: icon.rawValue)
+                                .font(.system(size: 38, weight: .medium))
+                                .foregroundStyle(mac.availability == .notDetected ? Brand.muted : Brand.text)
+                        }
+                    }
+                    .padding(.bottom, 18)
+                    .onGeometryChange(for: CGPoint.self) { proxy in
+                        let f = proxy.frame(in: .global)
+                        return CGPoint(x: f.midX, y: f.midY)
+                    } action: { center in
+                        guard isCenter, !isShowingStackedSheet, !departing else { return }
+                        heroCenter = center
+                        onHeroIconCenter(center)
+                    }
+                    .modifier(HeroIconDeparture(departing: departing && isCenter && !isShowingStackedSheet))
+
+                    Text(mac.name)
+                        .font(.wd(26, weight: .bold))
+                        .tracking(-0.5)
+                        .foregroundStyle(Brand.text)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+
+                    if !detailParts.isEmpty {
+                        Text(detailParts.joined(separator: " · "))
+                            .font(.wd(14, weight: .medium))
+                            .foregroundStyle(Brand.soft)
+                            .lineLimit(1)
+                            .padding(.top, 6)
+                            .opacity(isFlank ? 0 : 1)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .offset(x: outwardNudge)
+            }
+            .overlay(alignment: .top) {
+                // Top status + card-scoped "..." menu (overlaid so it never pushes center content downward)
+                HStack {
+                    HStack(spacing: 5) {
+                        Image(systemName: mac.availability.symbol)
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(mac.availability.label)
+                            .font(.wd(13, weight: .semibold))
+                    }
+                    .foregroundStyle(statusColor(for: mac.availability))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(isDark ? Color(red: 0.07, green: 0.09, blue: 0.12).opacity(0.78) : .white.opacity(0.88)))
+                    .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+
+                    Spacer()
+
+                    Menu {
+                        Button {
+                            customizingMac = mac
+                        } label: {
+                            Label("Customize Card", systemImage: "paintpalette")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            confirmingRemoveMac = mac
+                        } label: {
+                            Label("Remove Mac…", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Brand.soft)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(isDark ? Color(red: 0.07, green: 0.09, blue: 0.12).opacity(0.78) : .white.opacity(0.88)))
+                            .overlay(Circle().strokeBorder(Brand.hair, lineWidth: 1))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("\(mac.name) card options")
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .opacity(isFlank ? 0 : 1)
+                .allowsHitTesting(!isFlank)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 40, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 40, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(isDark ? 0.24 : 0.92), colors.primary.opacity(0.24)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+            )
+            .shadow(color: colors.primary.opacity(isCenter ? (isDark ? 0.24 : 0.16) : 0.06), radius: isCenter ? 32 : 16, y: isCenter ? 18 : 10)
+            .contextMenu {
+                Button {
+                    customizingMac = mac
+                } label: {
+                    Label("Customize Card", systemImage: "paintpalette")
+                }
+                Button(role: .destructive) {
+                    confirmingRemoveMac = mac
+                } label: {
+                    Label("Remove Mac…", systemImage: "trash")
+                }
+            }
+            .accessibilityLabel("\(mac.name), \(mac.availability.label)")
+
+        case .addNew:
+            ZStack {
+                infusedGlassBackground(tint: .ocean, subtle: true)
+                BlueprintGridPattern(lineColor: Brand.text.opacity(isDark ? 0.06 : 0.055))
+
+                VStack(spacing: 0) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Brand.blue.opacity(isDark ? 0.18 : 0.10))
+                            .frame(width: 82, height: 82)
+                        Image(systemName: "plus")
+                            .font(.system(size: 36, weight: .semibold))
+                            .foregroundStyle(Brand.blue)
+                    }
+                    .padding(.bottom, 18)
+
+                    Text("Connect a\nNew Mac")
+                        .font(.wd(24, weight: .bold))
+                        .tracking(-0.4)
+                        .foregroundStyle(Brand.text)
+                        .multilineTextAlignment(.center)
+
+                    Text("Saved Macs stay intact")
+                        .font(.wd(14, weight: .medium))
+                        .foregroundStyle(Brand.soft)
+                        .padding(.top, 6)
+                        .opacity(isFlank ? 0 : 1)
+                }
+                .padding(.horizontal, 24)
+                .offset(x: outwardNudge)
+            }
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 5) {
+                    Image(systemName: "cable.connector")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("USB-C Setup")
+                        .font(.wd(13, weight: .semibold))
+                }
+                .foregroundStyle(Brand.blue)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(isDark ? Color(red: 0.07, green: 0.09, blue: 0.12).opacity(0.78) : .white.opacity(0.88)))
+                .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+                .padding(.leading, 22)
+                .padding(.top, 22)
+                .opacity(isFlank ? 0 : 1)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 40, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 40, style: .continuous)
+                    .strokeBorder(.white.opacity(isDark ? 0.18 : 0.88), lineWidth: 1.2)
+            )
+            .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.10), radius: isCenter ? 28 : 14, y: isCenter ? 16 : 8)
+            .accessibilityLabel("Connect a New Mac over USB-C")
+        }
+    }
+
+    private func infusedGlassBackground(tint: MacGlassTint, subtle: Bool = false) -> some View {
+        infusedGlassBackground(colors: ResolvedCardColors(primary: tint.primaryBloom, secondary: tint.secondaryBloom), subtle: subtle)
+    }
+
+    private func infusedGlassBackground(colors: ResolvedCardColors, subtle: Bool = false) -> some View {
+        let strength: Double = subtle ? 0.12 : (isDark ? 0.28 : 0.26)
+        return ZStack {
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.10, green: 0.13, blue: 0.19).opacity(0.94), Color(red: 0.06, green: 0.08, blue: 0.12).opacity(0.92)]
+                    : [.white.opacity(0.93), Color(red: 0.94, green: 0.96, blue: 0.99).opacity(0.86)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [colors.primary.opacity(strength), .clear],
+                center: .topLeading, startRadius: 10, endRadius: 280
+            )
+            RadialGradient(
+                colors: [colors.secondary.opacity(strength * 0.82), .clear],
+                center: .bottomTrailing, startRadius: 10, endRadius: 260
+            )
+        }
+    }
+
+    private func statusColor(for availability: MacAvailabilityBadge) -> Color {
+        switch availability {
+        case .connected: return isDark ? Color(red: 0.29, green: 0.87, blue: 0.50) : Color(red: 0.07, green: 0.43, blue: 0.19)
+        case .available: return Brand.warn
+        case .notDetected: return Brand.muted
+        }
+    }
+
+    // MARK: - Primary CTA & Page Control
+
+    private var primaryCTA: some View {
+        let title: String
+        switch activeItem {
+        case .mac(let mac):
+            switch mac.availability {
+            case .connected: title = "Open \(mac.name)"
+            case .available: title = "Switch to \(mac.name)"
+            case .notDetected: title = "Try Connecting"
+            }
+        case .addNew:
+            title = "Connect via USB-C"
+        }
+
+        return Button {
+            activateItem(activeItem)
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.wd(16, weight: .semibold))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 28)
+            .frame(minWidth: 224, minHeight: 50)
+            .wdGlassCapsule(tint: Brand.blue, interactive: true, fallbackFill: Brand.blue, fallbackStroke: .clear)
+        }
+        .buttonStyle(PressedScaleButtonStyle())
+        .hoverEffect(.lift)
+    }
+
+    private var pageControl: some View {
+        let total = deckItems.count
+        return GeometryReader { g in
+            Button {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84)) {
+                    orbitStep += 1
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    ForEach(0..<total, id: \.self) { i in
+                        Capsule()
+                            .fill(i == activeIndex
+                                  ? (isDark ? Color.white.opacity(0.62) : Color(red: 0.05, green: 0.14, blue: 0.28).opacity(0.58))
+                                  : (isDark ? Color.white.opacity(0.22) : Color(red: 0.05, green: 0.14, blue: 0.28).opacity(0.24)))
+                            .frame(width: i == activeIndex ? 10 : 4, height: 4)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(isDark ? Color.white.opacity(0.06) : Color(red: 0.05, green: 0.14, blue: 0.28).opacity(0.08))
+                )
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mac \(activeIndex + 1) of \(total)")
+            .frame(width: g.size.width)
+        }
+        .frame(width: 120, height: 44)
+    }
+
+    // MARK: - Stacked Rounded Sheet (Connecting / Recovery / Connect a New Mac)
+
+    @ViewBuilder
+    private func stackedActionSheet(isLandscape: Bool) -> some View {
+        let cornerRadius: CGFloat = isLandscape ? 38 : 36
+        if multiMac.isPairingNewMac {
+            ZStack {
+                infusedGlassBackground(tint: .ocean, subtle: true)
+                BlueprintGridPattern(lineColor: Brand.text.opacity(isDark ? 0.06 : 0.055))
+                VStack(spacing: 22) {
+                    HStack {
+                        Label("USB-C Only", systemImage: "cable.connector")
+                            .font(.wd(13, weight: .semibold))
+                            .foregroundStyle(Brand.blue)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Brand.tile))
+                        Spacer()
+                        Text("Saved Macs stay intact")
+                            .font(.wd(13, weight: .semibold))
+                            .foregroundStyle(Brand.soft)
+                    }
+
+                    HStack(spacing: 20) {
+                        VStack(spacing: 6) {
+                            Image(systemName: "macbook.gen2").font(.system(size: 36))
+                            Text("New Mac").font(.wd(12, weight: .semibold)).foregroundStyle(Brand.soft)
+                        }
+                        Label("USB-C Cable", systemImage: "cable.connector.horizontal")
+                            .font(.wd(12, weight: .semibold))
+                            .foregroundStyle(Brand.blue)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Brand.blue.opacity(0.10)))
+                        VStack(spacing: 6) {
+                            Image(systemName: "ipad.landscape").font(.system(size: 30))
+                            Text("This iPad").font(.wd(12, weight: .semibold)).foregroundStyle(Brand.soft)
+                        }
+                    }
+                    .foregroundStyle(Brand.text)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: .infinity)
+                    .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Brand.tile))
+                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Brand.hair, lineWidth: 1))
+
+                    VStack(spacing: 6) {
+                        Text("Connect a New Mac")
+                            .font(.wd(28, weight: .bold))
+                            .foregroundStyle(Brand.text)
+                        Text("A 6-digit confirmation code appears on both screens before pairing completes.")
+                            .font(.wd(15))
+                            .foregroundStyle(Brand.soft)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    if let redirectFP = multiMac.pairRedirectFingerprint,
+                       let existing = multiMac.pairedMacs.first(where: { $0.fingerprint == redirectFP }) {
+                        VStack(spacing: 10) {
+                            Text("\(existing.name) is already paired. Open its card to connect, or plug in a different Mac over USB-C.")
+                                .font(.wd(14, weight: .medium))
+                                .foregroundStyle(Brand.warn)
+                                .multilineTextAlignment(.center)
+                            Button("Open \(existing.name)") {
+                                actions.onSelectMac(existing.fingerprint)
+                            }
+                            .font(.wd(14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 44)
+                            .wdGlassCapsule(tint: Brand.blue, interactive: true, fallbackFill: Brand.blue, fallbackStroke: .clear)
+                        }
+                        .padding(14)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Brand.warn.opacity(0.10)))
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        stepRow(number: "1", text: "Open WiredDisplayHost on the Mac you want to add.")
+                        stepRow(number: "2", text: "Plug in a USB-C data cable to start pairing automatically.")
+                    }
+
+                    HStack {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Waiting for USB-C cable…")
+                                .font(.wd(14, weight: .semibold))
+                                .foregroundStyle(Brand.soft)
+                        }
+                        Spacer()
+                        Button("Cancel") {
+                            actions.onCancel()
+                        }
+                        .font(.wd(15, weight: .semibold))
+                        .foregroundStyle(Brand.text)
+                        .padding(.horizontal, 24)
+                        .frame(minHeight: 46)
+                        .background(Capsule().fill(Brand.tile))
+                        .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+                    }
+                }
+                .frame(maxWidth: 520)
+                .padding(32)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(.white.opacity(isDark ? 0.16 : 0.85), lineWidth: 1.2))
+            .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.16), radius: 36, y: 20)
+        } else {
+            let resolvedFP = multiMac.targetFingerprint ?? activeConnectingFingerprint ?? multiMac.connectedFingerprint
+            let targetMac = resolvedFP.flatMap { fp in multiMac.pairedMacs.first { $0.fingerprint == fp } }
+                ?? multiMac.pairedMacs.first
+            let targetName = targetMac?.name ?? "Mac"
+            let cardColors = targetMac.map { styleStore.resolvedColors(for: $0) }
+                ?? ResolvedCardColors(primary: MacGlassTint.ocean.primaryBloom, secondary: MacGlassTint.ocean.secondaryBloom)
+            let isConnectedBeat = (statusStage == .connected || departing)
+            let fallbackMac = multiMac.fallbackFingerprint.flatMap { fb in
+                multiMac.pairedMacs.first { $0.fingerprint == fb }
+            }
+            let sheetHeroTitle: String = multiMac.switchTimedOut
+                ? "\(targetName) did not respond"
+                : (isConnectedBeat ? "Connected to \(targetName)" : "Connecting to \(targetName)…")
+            let sheetHeroSubtitle: String = multiMac.switchTimedOut
+                ? "Make sure WiredDisplayHost is open on \(targetName) and connected over USB-C or the same Wi-Fi network."
+                : (isConnectedBeat
+                    ? "Your Mac screen is ready."
+                    : (fallbackMac.map { "WiredDisplayHost stays open on \($0.name). Waiting for \(targetName) to respond." }
+                       ?? "Waiting for \(targetName) to respond over USB-C or local Wi-Fi."))
+
+            let statusBlendColor: Color = multiMac.switchTimedOut
+                ? Brand.warn
+                : (isConnectedBeat
+                    ? Color(red: 0.46, green: 0.82, blue: 0.18)   // BackdropMood.connected green
+                    : Color(red: 0.98, green: 0.68, blue: 0.14))  // BackdropMood.waiting orange
+
+            ZStack {
+                // Infused Glass card tinted by the Mac's custom color + blended with live orange (waiting) -> green (connected) status gradient.
+                // Fades out cleanly as WarpTunnel begins so the big green icon & RollingText suck 1:1 into the existing WarpTunnel!
+                ZStack {
+                    infusedGlassBackground(colors: cardColors)
+                    RadialGradient(
+                        colors: [statusBlendColor.opacity(isDark ? 0.34 : 0.30), .clear],
+                        center: .top,
+                        startRadius: 12,
+                        endRadius: 420
+                    )
+                    LinearGradient(
+                        colors: [statusBlendColor.opacity(isDark ? 0.16 : 0.14), .clear, cardColors.primary.opacity(isDark ? 0.14 : 0.10)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.42), value: isConnectedBeat)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [statusBlendColor.opacity(isDark ? 0.42 : 0.50), .white.opacity(isDark ? 0.16 : 0.82)],
+                                startPoint: .top, endPoint: .bottom
+                            ),
+                            lineWidth: 1.4
+                        )
+                )
+                .shadow(color: statusBlendColor.opacity(isDark ? 0.30 : 0.22), radius: 36, y: 18)
+                .opacity((departing || focusPull) ? 0 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: departing || focusPull)
+
+                VStack(spacing: 18) {
+                    // Larger iconic orange waiting -> green connected status icon + HeroIconDeparture vanishing point
+                    IconTile(assetName: sheetStatusAsset, size: isLandscape ? 136 : 120)
+                        .shadow(color: sheetStatusShadow, radius: 28, y: 12)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: sheetStatusAsset)
+                        .onGeometryChange(for: CGPoint.self) { proxy in
+                            let f = proxy.frame(in: .global)
+                            return CGPoint(x: f.midX, y: f.midY)
+                        } action: { center in
+                            guard !departing else { return }
+                            heroCenter = center
+                            onHeroIconCenter(center)
+                        }
+                        .modifier(HeroIconDeparture(departing: departing))
+                        .zIndex(1)
+
+                    // Preserved RollingText scramble/reveal typography synced to the orange -> green beat
+                    RollingText(text: sheetHeroTitle, delay: 0.15, partial: true) {
+                        $0
+                            .font(.wd(isLandscape ? 36 : 30, weight: .bold))
+                            .tracking(-0.7)
+                            .foregroundStyle(Brand.text)
+                            .multilineTextAlignment(.center)
+                    }
+                    .departs(departing, toward: heroCenter, order: 4)
+
+                    RollingText(text: sheetHeroSubtitle, delay: 0.5, scramble: false) {
+                        $0
+                            .font(.wd(16))
+                            .foregroundStyle(Brand.soft)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: 460)
+                    .departs(departing, toward: heroCenter, order: 3)
+
+                    Label(
+                        multiMac.switchTimedOut ? "Not detected" : (isConnectedBeat ? "Connected" : "Waiting for \(targetName)"),
+                        systemImage: multiMac.switchTimedOut ? "wifi.slash" : (isConnectedBeat ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
+                    )
+                    .font(.wd(13, weight: .semibold))
+                    .foregroundStyle(
+                        multiMac.switchTimedOut
+                            ? Brand.warn
+                            : (isConnectedBeat ? Color(red: 0.08, green: 0.56, blue: 0.22) : Color.orange)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Brand.tile))
+                    .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+                    .departs(departing, toward: heroCenter, order: 2)
+
+                    if !multiMac.switchTimedOut && !isConnectedBeat {
+                        Button("Cancel") {
+                            activeConnectingFingerprint = nil
+                            actions.onCancel()
+                        }
+                        .font(.wd(15, weight: .semibold))
+                        .foregroundStyle(Brand.text)
+                        .padding(.horizontal, 28)
+                        .frame(minHeight: 46)
+                        .background(Capsule().fill(Brand.tile))
+                        .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+                        .padding(.top, 8)
+                        .departs(departing, toward: heroCenter, order: 1)
+                    } else if multiMac.switchTimedOut, let targetMac {
+                        HStack(spacing: 12) {
+                            Button("Try Again") {
+                                actions.onSelectMac(targetMac.fingerprint)
+                            }
+                            .font(.wd(15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 26)
+                            .frame(minHeight: 46)
+                            .wdGlassCapsule(tint: Brand.blue, interactive: true, fallbackFill: Brand.blue, fallbackStroke: .clear)
+
+                            Button(fallbackMac.map { "Back to \($0.name)" } ?? "Back to Your Macs") {
+                                activeConnectingFingerprint = nil
+                                actions.onCancel()
+                            }
+                            .font(.wd(15, weight: .semibold))
+                            .foregroundStyle(Brand.text)
+                            .padding(.horizontal, 22)
+                            .frame(minHeight: 46)
+                            .background(Capsule().fill(Brand.tile))
+                            .overlay(Capsule().strokeBorder(Brand.hair, lineWidth: 1))
+                        }
+                        .padding(.top, 8)
+                    }
+                }
+                .padding(32)
+            }
+        }
+    }
+
+    private func stepRow(number: String, text: String) -> some View {
+        HStack(spacing: 12) {
+            Text(number)
+                .font(.wd(13, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Brand.blue))
+            Text(text)
+                .font(.wd(15, weight: .medium))
+                .foregroundStyle(Brand.text)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Brand.tile))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Brand.hair, lineWidth: 1))
+    }
+
+    private func orbitTo(index: Int) {
+        let total = max(deckItems.count, 1)
+        let cur = activeIndex
+        var delta = index - cur
+        if delta > total / 2 { delta -= total }
+        if delta < -total / 2 { delta += total }
+        withAnimation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.86)) {
+            orbitStep += delta
+        }
+    }
+
+    private func activateItem(_ item: DeckItem) {
+        switch item {
+        case .mac(let mac):
+            actions.onSelectMac(mac.fingerprint)
+        case .addNew:
+            actions.onConnectNewMac()
+        }
+    }
+}
+
+private struct BlueprintGridPattern: View {
+    let lineColor: Color
+    var body: some View {
+        Canvas { ctx, size in
+            let step: CGFloat = 36
+            var path = Path()
+            var x: CGFloat = 0
+            while x <= size.width {
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                x += step
+            }
+            var y: CGFloat = 0
+            while y <= size.height {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            ctx.stroke(path, with: .color(lineColor), lineWidth: 1)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Bottom-anchored Liquid Glass Customize Card tray (Rename + 10 curated tints + Color Wheel + 8 SF Symbols + Emoji + Remove Mac).
+private struct MacCustomizeSheet: View {
+    let mac: PairedMacRow
+    var onRename: (String) -> Void
+    var onClose: () -> Void
+    var onRequestRemove: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var nameInput: String = ""
+    @State private var customEmojiInput: String = ""
+    private var styleStore: MacCardStyleStore { MacCardStyleStore.shared }
+    private var isDark: Bool { colorScheme == .dark }
+
+    private let tintColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 5)
+    private let iconColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+    private let quickEmojis = ["💻", "🖥️", "🏠", "💼", "🎬", "🎵", "⚡️", "🚀"]
+
+    private var colorWheelBinding: Binding<Color> {
+        Binding(
+            get: { styleStore.resolvedColors(for: mac).primary },
+            set: { newColor in styleStore.setCustomColor(newColor, for: mac) }
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact tray header
+            HStack {
+                Text("Customize Card")
+                    .font(.wd(17, weight: .bold))
+                    .foregroundStyle(Brand.text)
+                Spacer()
+                Button("Done") {
+                    commitRename()
+                    onClose()
+                }
+                .font(.wd(15, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .frame(minHeight: 36)
+                .wdGlassCapsule(tint: Brand.blue, interactive: true, fallbackFill: Brand.blue, fallbackStroke: .clear)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            Divider().overlay(Brand.hair)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Rename saved Mac
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Mac Name")
+                            .font(.wd(12, weight: .semibold))
+                            .foregroundStyle(Brand.muted)
+                        HStack(spacing: 10) {
+                            TextField("Mac name", text: $nameInput)
+                                .font(.wd(15, weight: .medium))
+                                .foregroundStyle(Brand.text)
+                                .padding(.horizontal, 12)
+                                .frame(height: 42)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.tileElevated))
+                                .submitLabel(.done)
+                                .onSubmit { commitRename() }
+                            Button("Save") {
+                                commitRename()
+                            }
+                            .font(.wd(14, weight: .semibold))
+                            .foregroundStyle(Brand.blue)
+                            .padding(.horizontal, 14)
+                            .frame(height: 42)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.blue.opacity(0.12)))
+                        }
+                    }
+
+                    // Infused Glass Tint + Native Color Wheel
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Infused Glass Tint")
+                                .font(.wd(12, weight: .semibold))
+                                .foregroundStyle(Brand.muted)
+                            Spacer()
+                            HStack(spacing: 6) {
+                                Text("Color Wheel")
+                                    .font(.wd(12, weight: .medium))
+                                    .foregroundStyle(Brand.soft)
+                                ColorPicker("Custom Color", selection: colorWheelBinding, supportsOpacity: false)
+                                    .labelsHidden()
+                                    .accessibilityLabel("Open color wheel for custom infused glass tint")
+                            }
+                        }
+                        LazyVGrid(columns: tintColumns, spacing: 10) {
+                            ForEach(MacGlassTint.allCases) { tint in
+                                let selected = styleStore.customColorHex(for: mac) == nil && styleStore.resolvedTint(for: mac) == tint
+                                Button {
+                                    styleStore.setTint(tint, for: mac)
+                                } label: {
+                                    Circle()
+                                        .fill(tint.swatchGradient)
+                                        .frame(width: 34, height: 34)
+                                        .padding(4)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(selected ? Brand.blue : .clear, lineWidth: 2.5)
+                                        )
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(tint.label) glass tint")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                    }
+
+                    // Hardware & Studio SF Symbols
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Hardware & Studio Icons")
+                            .font(.wd(12, weight: .semibold))
+                            .foregroundStyle(Brand.muted)
+                        LazyVGrid(columns: iconColumns, spacing: 8) {
+                            ForEach(MacCardIcon.allCases) { icon in
+                                let selected = styleStore.resolvedEmoji(for: mac) == nil && styleStore.resolvedIcon(for: mac) == icon
+                                Button {
+                                    customEmojiInput = ""
+                                    styleStore.setIcon(icon, for: mac)
+                                } label: {
+                                    Image(systemName: icon.rawValue)
+                                        .font(.system(size: 19, weight: .semibold))
+                                        .foregroundStyle(selected ? .white : Brand.text)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(selected ? Brand.blue : Brand.tileElevated)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(icon.accessibilityName)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                    }
+
+                    // Emoji Icon (quick presets + native iPadOS Emoji keyboard input)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Emoji Icon")
+                                .font(.wd(12, weight: .semibold))
+                                .foregroundStyle(Brand.muted)
+                            Spacer()
+                            TextField("Any emoji", text: $customEmojiInput)
+                                .font(.system(size: 18))
+                                .multilineTextAlignment(.center)
+                                .frame(width: 96, height: 34)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Brand.tileElevated))
+                                .onChange(of: customEmojiInput) { _, newValue in
+                                    let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard let first = trimmed.first else { return }
+                                    let single = String(first)
+                                    if customEmojiInput != single { customEmojiInput = single }
+                                    styleStore.setEmoji(single, for: mac)
+                                }
+                                .accessibilityLabel("Type any emoji for this Mac card")
+                        }
+                        LazyVGrid(columns: iconColumns, spacing: 8) {
+                            ForEach(quickEmojis, id: \.self) { emoji in
+                                let selected = styleStore.resolvedEmoji(for: mac) == emoji
+                                Button {
+                                    customEmojiInput = emoji
+                                    styleStore.setEmoji(emoji, for: mac)
+                                } label: {
+                                    Text(emoji)
+                                        .font(.system(size: 21))
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(selected ? Brand.blue.opacity(0.20) : Brand.tileElevated)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(selected ? Brand.blue : .clear, lineWidth: 2)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Emoji \(emoji)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                    }
+
+                    Divider().overlay(Brand.hair)
+
+                    Button(role: .destructive) {
+                        onRequestRemove()
+                    } label: {
+                        Label("Remove Mac…", systemImage: "trash")
+                            .font(.wd(15, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                }
+                .padding(18)
+            }
+            .frame(maxHeight: 330)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(isDark ? Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.95) : .white.opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(.white.opacity(isDark ? 0.16 : 0.88), lineWidth: 1.2)
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.18), radius: 30, y: 12)
+        .onAppear {
+            nameInput = mac.name
+            customEmojiInput = styleStore.resolvedEmoji(for: mac) ?? ""
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != mac.name else { return }
+        onRename(trimmed)
     }
 }

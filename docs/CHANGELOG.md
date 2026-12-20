@@ -4618,3 +4618,613 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 **Change:** three lines in the README now say things more directly: the link to the feature list, and the picture quality and Touch ID / Face ID points under "Already using Sidecar?". No claim was added.
 
 **Verified:** `scripts/check-product-facts.py` passes.
+
+## CHANGE ID: P1-291 — Audio stream status pill shows "On" only when Mac audio is actually active
+
+**Files changed:** `Shared/HostCore/AudioStreamStatus.swift` (new), `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/SettingsWindow.swift`, `Tests/Unit/WDHostCoreTests/AudioStreamStatusTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `AudioStreamStatus`: added pure `macSoundActive(iPadSpeakerEnabled:driverLoaded:microphonePermission:macOutputIsIPad:)` and `iPadMicrophoneActive(iPadMicrophoneEnabled:driverLoaded:)` helpers in `WDHostCore`.
+- `SettingsWindow` and `StatusPanel`: the "Mac Sound on iPad" indicator now shows `On` only when the iPad speaker toggle is on, the audio driver is loaded in Core Audio (`audioDriver.loaded`, so `.outdated` drivers that are still streaming stay `On`), microphone permission is granted, and Mac output is routed to "iPad Speaker" (previously showed `On` whenever the iPad's default-on speaker toggle was armed even when the feature was unused). "iPad Microphone" similarly requires the audio driver to be loaded.
+
+**Verified:** `swift build --product WiredDisplayHost` and `swift test` (300 tests, 0 failures, including 5 new `AudioStreamStatusTests`).
+
+## CHANGE ID: P1-292 — Remove notarized wording from DMG Extras user-facing text (P-011)
+
+**Files changed:** `scripts/build-dmg.sh`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `scripts/build-dmg.sh`: updated `GATEKEEPER_EN` and `GATEKEEPER_ID` (lines 39–48) so the generated `Extras/README.txt` and `Extras/PANDUAN-INSTALASI.txt` no longer mention "notarized" / "dinotarisasi" (release builds state "Signed with Apple Developer ID." / "Sudah ditandatangani dengan Apple Developer ID."; local builds retain "Open Anyway" guidance without the forbidden term). The notarization pipeline and script comments are unchanged.
+
+**Verified:** `bash -n scripts/build-dmg.sh` passes; grep over lines 39–108 (all generated `Extras/README.txt` and `Extras/PANDUAN-INSTALASI.txt` text) returns zero matches for `notariz`/`dinotarisasi`/`notarisasi`.
+
+## CHANGE ID: P1-293 — AudioDriverKit Spike scaffold, build script, and temporary CLI activator (K-010 Step 1a)
+
+**Files changed:** `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.iig` (new), `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.cpp` (new), `scripts/build-audio-dext.sh` (new), `scripts/build-host-app.sh`, `macOSHost/Host/AudioDextSpikeCLI.swift` (new), `macOSHost/Host/main.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.{iig,cpp}`: minimal AudioDriverKit `.dext` Spike publishing one visible output device (`"iPad Speaker (DriverKit)"`, `app.wireddisplay.dext.audio.speaker`) and one hidden input device (`"iPad Speaker Tap (DriverKit)"`, `app.wireddisplay.dext.audio.speaker.tap`, `SetIsHidden(true)`) at 48 kHz Float32 with a monotonic `IOTimerDispatchSource` zero-timestamp clock (`WakeAtTime(kIOTimerClockMachAbsoluteTime, ...)` in Mach ticks).
+- `scripts/build-audio-dext.sh` & `scripts/build-host-app.sh`: compiles with `iig` + DriverKit SDK (`arm64-apple-driverkit23.0`, `-Wall -Wextra -Werror`), extracts Team/Bundle ID dynamically from local provisioning profile, claims only the 5 minimal `.dext` entitlements (`driverkit`, `driverkit.family.audio`, `app-sandbox`, `application-identifier`, `team-identifier`), enforces strict profile-to-identity pairing (Apple Development + `-Dev` profile for local testing; Developer ID Application + release profile for notarization, failing fast on mismatch), and embeds into `Contents/Library/SystemExtensions/` only when `WD_AUDIO_DEXT=1` (off by default).
+- `AudioDextSpikeCLI.swift` & `main.swift`: temporary `--test-audio-dext-activate` / `--test-audio-dext-deactivate` early-exit CLI flags for Step 1b Spike verification without touching `HostAudioBridge`, `AudioRouter`, `WiredDisplayAudio.c`, or UI.
+
+**Verified:** `./scripts/build-audio-dext.sh` builds and passes `codesign --verify --strict`; `bash -n` on both scripts passes; `swift build --product WiredDisplayHost` and `swift test` pass.
+
+## CHANGE ID: P1-294 — Add opt-in AudioDriverBackend UID abstraction in WDHostCore and WDMacAudio (K-010 Step 2a)
+
+**Files changed:** `Shared/HostCore/AudioDriverBackend.swift` (new), `Shared/MacAudio/AudioDevices.swift`, `Package.swift`, `Tests/Unit/WDHostCoreTests/AudioDriverBackendTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/AudioDriverBackend.swift`: added `AudioDriverBackend` (`.hal` default, `.driverKit` opt-in, `defaultBackend = .hal`, safe `resolved(from:)` fallback to `.hal`), `WiredAudioDeviceRole` (4 one-way roles with `isHidden`), distinct UID/display-name mapping (`dev.wireddisplay.audio.*` vs `app.wireddisplay.dext.audio.*`, `"… (DriverKit)"` suffix to avoid coexistence duplicates), and cross-backend UID matching (`owns`, `role(forUID:)`, `match(uid:)`, `isWiredDisplayDevice(uid:)`).
+- `Shared/MacAudio/AudioDevices.swift` & `Package.swift`: linked `WDMacAudio` to `WDHostCore`; added `WiredAudioDevice.role`, `from(role:)`, `uid(for:)`, `match(uid:)`, `isWiredDisplayUID(_:)`, and `AudioDevices.find(_:backend:)` (defaulting to `.hal`) plus `AudioDevices.find(uid:)`. Existing HAL callers and behavior remain 100% unchanged.
+- `Tests/Unit/WDHostCoreTests/AudioDriverBackendTests.swift`: added 10 unit tests covering default fallback, exact legacy HAL UIDs, DriverKit UIDs, mutual disjointness, display-name uniqueness, visibility, round-trip matching, unrelated UIDs, and Codable/bundle ID.
+
+**Verified:** `swift build --product WiredDisplayHost`, `swift build --product wd-audio-probe`, and `swift test` (310 tests, 0 failures, including 10 new `AudioDriverBackendTests`); rollback verified via `git revert --no-commit` + `swift build`.
+
+## CHANGE ID: P1-295 — Implement 4 AudioDriverKit devices and lock-free loopback ring buffers (K-010 Step 2b)
+
+**Files changed:** `MacVirtualDevices/AudioDriverKit/LoopbackRing.hpp` (new), `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.iig`, `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.cpp`, `Tests/Unit/WDLoopbackRingBridge/` (new), `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift` (new), `Package.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `MacVirtualDevices/AudioDriverKit/LoopbackRing.hpp`: extracted the lock-free `16384`-frame (`~341.33 ms @ 48 kHz`) loopback ring buffer into a pure C++ header with zero DriverKit dependencies, atomic `written_end` frame-validity window `[written_end - 16384, written_end)` (BUG-028), and `Reset()` that zeroes `samples` and `written_end` so initial gaps before the first write never leak previous-session audio.
+- `WiredDisplayAudioDriver.{iig,cpp}`: expanded the Spike `.dext` to all four one-way `IOUserAudioDevice` instances matching HAL D-017/D-032 with coexistence-safe names and UIDs (`"iPad Speaker (DriverKit)"`, hidden `"iPad Speaker Tap (DriverKit)"`, `"iPad Microphone (DriverKit)"`, hidden `"iPad Microphone Feed (DriverKit)"`), pre-mapped `IOMemoryMap` stream DMA pointers, per-channel `LoopbackRing` with `Reset()` on channel start/stop, per-channel shared zero-timestamp timeline synchronization, and zero locks or heap allocations in `IOOperationHandler`.
+- `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`: added 6 host unit tests exercising `LoopbackRing.hpp` directly (silent initial gap after `Reset()`, ring-boundary wrap, stopped writer → silence, two readers seeing identical audio, partial lead/tail silence, and zero/oversized frame guards).
+
+**Verified:** `./scripts/build-audio-dext.sh` (both Development and Developer ID Release, `-Wall -Wextra -Werror`, `codesign --verify --strict`), `swift build --product WiredDisplayHost`, `swift test` (316 tests, 0 failures, 0 warnings, including 6 new `LoopbackRingTests`), and rollback via `git revert --no-commit` + `.dext` rebuild.
+
+## CHANGE ID: P1-296 — Add lock-free volume/mute controls and stall-resilient zero-timestamp clock to AudioDriverKit (K-010 Step 2c)
+
+**Files changed:** `MacVirtualDevices/AudioDriverKit/LoopbackRing.hpp`, `MacVirtualDevices/AudioDriverKit/SpeakerVolumeControl.iig` (new), `MacVirtualDevices/AudioDriverKit/SpeakerMuteControl.iig` (new), `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.iig`, `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.cpp`, `scripts/build-audio-dext.sh`, `Tests/Unit/WDLoopbackRingBridge/include/WDLoopbackRingBridge.h`, `Tests/Unit/WDLoopbackRingBridge/WDLoopbackRingBridge.cpp`, `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `LoopbackRing.hpp`: added `VolumeControlState` (`-64...0 dB` linear scalar ↔ dB ↔ `pow(10, dB/20)` gain matching HAL, lock-free atomic reads/writes) and `ZeroTimestampClock` (double-precision `ticks_per_ring` matching HAL `GetZeroTimeStamp`, single-step recovery from stalls > 1 ring period or sleep/wake jumps, phase-locked `NextWakeHostTime`, strictly monotonic period advances).
+- `SpeakerVolumeControl.iig`, `SpeakerMuteControl.iig`, `WiredDisplayAudioDriver.cpp`, & `scripts/build-audio-dext.sh`: attached `IOUserAudioLevelControl` (`VolumeControl`, `-64...0 dB`, main output) and `IOUserAudioBooleanControl` (`MuteControl`, main output) to `"iPad Speaker (DriverKit)"`, updating `VolumeControlState` in `HandleChangeDecibelValue` / `HandleChangeScalarValue` / `HandleChangeControlValue` and applying `CurrentGain()` lock-free on `WriteEnd`; wired per-channel `ZeroTimestampClock` into `StartDevice` and `ClockTimerFired`; updated `build-audio-dext.sh` to generate `.iig` stubs for all `*.iig` files in `MacVirtualDevices/AudioDriverKit/`.
+- `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`: added 3 unit tests covering `CopyScaledRingRange` (gains `0`, `0.25`, `0.5`, `1.0` across ring wrap), scalar/dB/mute/NaN/clamp gain mapping, and `ZeroTimestampClock` normal advances plus 12-period (~4.1 s) and 1000-period (~5.7 min) stall recovery.
+
+**Verified:** `bash -n scripts/build-audio-dext.sh`, `./scripts/build-audio-dext.sh` (Development & Developer ID Release, `-Wall -Wextra -Werror`, `codesign --verify --strict`), `swift build --product WiredDisplayHost`, `swift test` (319 tests, 0 failures, 0 warnings, including 9 `LoopbackRingTests`), and rollback via `git revert --no-commit` + `.dext` rebuild.
+
+## CHANGE ID: P1-297 — Add AudioExtensionManager (M1/M2 states), dual-backend AudioDriverProbe, and full optional .dext embed (K-010 Step 3)
+
+**Files changed:** `Shared/HostCore/AudioExtensionState.swift` (new), `macOSHost/Host/AudioExtensionManager.swift` (new), `macOSHost/Host/AudioDextSpikeCLI.swift` (removed), `macOSHost/Host/AudioDriverProbe.swift`, `macOSHost/Host/main.swift`, `scripts/build-host-app.sh`, `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/AudioExtensionState.swift`: added pure M1/M2 decision types — 7 explicit `AudioExtensionStatus` states (`notInstalled`, `needsApproval`, `needsRestart(pendingAction:)`, `enabledDeviceUnavailable`, `ready`, `disabledInSettings`, `failed(String)`), `AudioExtensionVersion` (upgrade/downgrade comparison), `AudioExtensionSnapshot.resolvedStatus()`, `AudioExtensionLocationPolicy` (`/Applications/` requirement without silent moves), and `AudioBackendsStatus` (readiness guard + structured M2 `diagnosticSummary`).
+- `macOSHost/Host/AudioExtensionManager.swift` & `main.swift`: replaced temporary `AudioDextSpikeCLI.swift` with full `AudioExtensionManager` managing `OSSystemExtensionRequest` lifecycle (explicit user-initiated install/uninstall only, never auto-activates on launch/update, matches `ObjectIdentifier(request)` across `didFinishWithResult`/`didFailWithError`/`requestNeedsUserApproval`/`actionForReplacingExtension` so `propertiesRequest` callbacks never trigger false completion, query loops, or failure overwrites, re-queries status on `didBecomeActive` while preserving `needsApproval`, opens System Settings at most once per request, preserves pending-restart state on `.willCompleteAfterReboot`, classifies cancel/auth/MDM/location errors cleanly, retains `--test-audio-dext-activate`/`--test-audio-dext-deactivate` CLI entrypoint through the manager).
+- `macOSHost/Host/AudioDriverProbe.swift`: kept HAL `current()` probing 100% unchanged; added `driverKitDevicesLoaded()` and `backendsStatus(selectedBackend:activeStreamingBackend:)` for separate dual-backend reporting.
+- `scripts/build-host-app.sh`: updated `NSSystemExtensionUsageDescription` to cover both the camera and optional virtual audio system extensions, and ensured optional `WD_AUDIO_DEXT=1` embed skips cleanly (exit 2) when no `.dext` provisioning profile is present.
+- `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift`: added 5 unit tests covering all 7 M1 states, non-ready invariants, version upgrade/downgrade policy, `/Applications/` location policy, and dual-backend readiness/diagnostics.
+
+**Verified:** `bash -n scripts/build-host-app.sh`, `swift build --product WiredDisplayHost`, `swift test` (324 tests, 0 failures, 0 warnings, including 5 new `AudioExtensionStateTests`), and rollback via `git revert --no-commit` + `swift build --product WiredDisplayHost`.
+
+## CHANGE ID: P1-298 — Opt-in AudioDriverBackend wiring in HostAudioBridge, AudioRouter, HostController, HostFleet, and main (K-010 Step 4)
+
+**Files changed:** `Shared/HostCore/AudioBackendSwitchPolicy.swift` (new), `Shared/HostCore/AudioExtensionState.swift`, `macOSHost/Host/AudioExtensionManager.swift`, `macOSHost/Host/AudioRouter.swift`, `macOSHost/Host/HostAudioBridge.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/HostFleet.swift`, `macOSHost/Host/main.swift`, `Tests/Unit/WDHostCoreTests/AudioBackendSwitchPolicyTests.swift` (new), `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/AudioBackendSwitchPolicy.swift`: added pure M1 & M2 switching, startup resolution, and runtime reconciliation rules (`evaluateSwitch` blocks mid-call/recording switches, blocks `.driverKit` until `.ready`, blocks HAL rollback when HAL is missing, and separates Microphone TCC status; `effectiveBackend` defaults to `.hal` and falls back to `.hal` whenever `.driverKit` is not `.ready`; `reconcileActiveBackend` falls back to `.hal` when loaded or restores physical Mac audio if `.driverKit` disappears mid-session).
+- `Shared/HostCore/AudioExtensionState.swift` & `macOSHost/Host/AudioExtensionManager.swift`: handled cold-start `.ready` detection when all four `.dext` devices are already live in Core Audio before async `propertiesRequest` completes, stored a strong `RequestBox` reference to the active `OSSystemExtensionRequest`, and gated `didBecomeActive` observation and `propertiesRequest` queries behind `isBundledInApp` so default HAL-only builds have zero extra observers or `sysextd` calls.
+- `macOSHost/Host/AudioRouter.swift`: recognized both HAL and DriverKit UIDs (`isWiredDisplayUID`, `isWired`), added `activeBackend` (default `.hal`, updated synchronously in `setBackend(_:)` before async `restoreFromIPad` + re-route), `restoreToPhysicalDevices()`, and `onDevicesChanged`.
+- `macOSHost/Host/HostAudioBridge.swift`, `HostController.swift`, `HostFleet.swift`, & `main.swift`: wired backend UID resolution (`AudioDevices.find(..., backend:)`, default `.hal`), added `HostAudioBridge.setBackend(_:)` + lock-free `isActiveCallOrRecording` (no main-thread `queue.sync`), `HostFleet.setAudioBackend(_:)` + `reconcileAudioBackendIfNeeded()` (auto-fallback when `.driverKit` disappears mid-session) + `applyInitialAudioBackend(cliOverride:)` with M2 diagnostic logging and optional `--audio-backend <hal|driverKit>` CLI override for Step 5 A/B testing; legacy HAL default path and UI (HAL-only status pill in Phase A) remain unchanged.
+- `Tests/Unit/WDHostCoreTests/AudioBackendSwitchPolicyTests.swift`: added 6 unit tests covering mid-session blocking, non-ready blocking, separate Microphone TCC reporting, missing-HAL rollback guard, default `.hal` fallback, and runtime reconciliation when DriverKit disappears.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (330 tests, 0 failures, 0 warnings, including 6 new `AudioBackendSwitchPolicyTests`), and rollback via `git revert --no-commit` + `swift build --product WiredDisplayHost`.
+
+## CHANGE ID: P1-299 — Reduce AudioDriverKit zero-timestamp period to 2048 frames (42.67 ms), register --audio-backend CLI flag, and log post-query needsApproval verification (K-010 Step 5 fix)
+
+**Files changed:** `MacVirtualDevices/AudioDriverKit/LoopbackRing.hpp`, `MacVirtualDevices/AudioDriverKit/WiredDisplayAudioDriver.cpp`, `macOSHost/Host/main.swift`, `macOSHost/Host/AudioExtensionManager.swift`, `Tests/Unit/WDLoopbackRingBridge/include/WDLoopbackRingBridge.h`, `Tests/Unit/WDLoopbackRingBridge/WDLoopbackRingBridge.cpp`, `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `LoopbackRing.hpp` & `WiredDisplayAudioDriver.cpp`: decoupled AudioDriverKit stream DMA buffer and `in_zero_timestamp_period` (`kStreamFrames = 2048` = `42.67 ms @ 48 kHz`) from the internal loopback history (`kRingFrames = 16384` = `341.33 ms`) via lock-free `CopyBetweenRings`, targeting an ~8× reduction in `AudioDeviceStart` / PLW-06 on-demand resume latency while keeping full 341 ms ring safety and BUG-028 frame validity.
+- `macOSHost/Host/main.swift`: registered `--audio-backend <hal|driverKit>` in `parseOptions()` so CLI-driven A/B testing no longer fails with `unknown flag --audio-backend`.
+- `macOSHost/Host/AudioExtensionManager.swift`: in CLI mode, triggers `querySystemStatus()` while awaiting approval and logs `post-properties-query status=...` to verify `.needsApproval` persistence across `propertiesRequest`.
+- `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`: updated tests to exercise separate `2048`-frame stream DMA wraps and `16384`-frame internal ring wraps simultaneously, plus `2048`-frame `ZeroTimestampClock` stall recovery.
+
+**Verified:** `./scripts/build-audio-dext.sh` (Dev & Release, `-Wall -Wextra -Werror`, `codesign --verify --strict`), `swift build --product WiredDisplayHost`, `swift test` (330 tests, 0 failures, 0 warnings), and rollback via `git revert --no-commit` + `.dext` rebuild.
+
+## CHANGE ID: P1-300 — Contextual OSSystemExtensionError.extensionNotFound (code 4) messaging and locale-safe notarize-app.sh (K-010 B0.1)
+
+**Files changed:** `Shared/HostCore/AudioExtensionState.swift`, `macOSHost/Host/AudioExtensionManager.swift`, `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift`, `scripts/notarize-app.sh`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/AudioExtensionState.swift`: added `AudioExtensionErrorAdvisor.extensionNotFoundMessage(...)` to produce contextual user-facing guidance for `OSSystemExtensionError.extensionNotFound` (code 4), distinguishing (1) missing `.dext` in bundle, (2) app launched outside `/Applications`, (3) downgrade/terminating-slot rejection (`isUninstalling` or `isDowngrade`), (4) cold-start when another DriverKit audio version is already loaded in Core Audio, and (5) generic not-found without blindly recommending a Mac restart.
+- `macOSHost/Host/AudioExtensionManager.swift`: wired `.extensionNotFound` in `didFailWithError` / `userFacingErrorMessage` to `AudioExtensionErrorAdvisor.extensionNotFoundMessage(...)` using live snapshot, active/bundled version, and `AudioDriverProbe.driverKitDevicesLoaded()`.
+- `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift`: added `testContextualExtensionNotFoundErrorMessages` covering all 5 contextual branches.
+- `scripts/notarize-app.sh`: replaced non-ASCII ellipsis directly following `$APP` / `$PROFILE` with `${APP}...` / `${PROFILE}...` so `set -u` no longer fails with `APP?: unbound variable` under non-UTF-8 locales.
+
+**Verified:** `LC_ALL=C bash -n scripts/notarize-app.sh`, `swift build --product WiredDisplayHost` (0 warnings), and `swift test` (331 tests, 0 failures, 0 warnings).
+
+
+## CHANGE ID: P1-301 — Keep Ultra 4:4:4 10-bit HEVC at encode depth 1 with synchronous CompleteFrames (K-018 / BN-01)
+
+**Files changed:** `Shared/HostCore/EncoderRateLimits.swift`, `macOSHost/Host/VideoEncoder.swift`, `Tests/Unit/WDHostCoreTests/EncoderRateLimitsTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/EncoderRateLimits.swift`: added `maxInFlightEncode(isFull444:)` (`1` for full `4:4:4` Ultra, `3` for `4:2:0` lanes) and updated `shouldPipelineHEVC(sinceLastSubmitNanos:isFull444:)` to return `false` when `isFull444` is `true`, preventing 3-frame queue buildup inside VideoToolbox's standard-RC `4:4:4/10` lookahead buffer during continuous 60 Hz motion while leaving `4:2:0` (`Balanced` / Wi-Fi) untouched.
+- `macOSHost/Host/VideoEncoder.swift`: wired `maxInFlightEncode` and `pipelineAsync` to `EncoderRateLimits` using `isFull444: chroma == .c444`.
+- `Tests/Unit/WDHostCoreTests/EncoderRateLimitsTests.swift`: added unit assertions covering `maxInFlightEncode(isFull444:)` and `shouldPipelineHEVC(..., isFull444: true)`.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (331 tests, 0 failures, 0 warnings), and live USB-C `3180×2384` 60 Hz Ultra window-drag check (`encode p50 24.6–28.4 → 13.7–15.4 ms`, `p95 65.3–71.9 → 22.9–25.8 ms`, `capture→sendQueue 66.3–86.6 → 15.1–18.9 ms`, encoded FPS `40.3–51.3 → 52.0–58.4 fps`).
+
+
+## CHANGE ID: P1-302 — Opt-in AudioDriverKit 7-state UI, guided HAL-to-DriverKit migration flow, and active == bundled error polish (K-010 Tahap B1)
+
+**Files changed:** `Shared/HostCore/AudioExtensionState.swift`, `Shared/HostCore/AudioMigrationGuide.swift` (new), `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/main.swift`, `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift`, `Tests/Unit/WDHostCoreTests/AudioMigrationGuideTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/AudioExtensionState.swift`: polished `AudioExtensionErrorAdvisor.extensionNotFoundMessage` so `active == bundled` explains that the bundled version is already active rather than saying "Another DriverKit audio version"; added pure `AudioDriverKitPresentation` mapping all 7 `AudioExtensionStatus` states, `/Applications` location notice, separate Microphone TCC notice ("display works without it"), manual System Settings fallback path, and `isEffectiveAudioDriverReady` so DriverKit-only setups show Active without HAL.
+- `Shared/HostCore/AudioMigrationGuide.swift`: added pure 5-step guided HAL-to-DriverKit migration state machine (`M3`) requiring DriverKit ready + playback verification + optional Microphone verify-or-skip + per-app coexistence acknowledgement before enabling optional legacy HAL removal, with explicit destructive confirmation copy stating Core Audio restart consequences and that Camera/Touch ID are unaffected.
+- `macOSHost/Host/StatusPanel.swift`, `SettingsWindow.swift`, & `main.swift`: added opt-in `DriverKit Audio (Opt-in)` card (7-state status, HAL/DriverKit segmented picker gated on `.ready` and idle audio, location/mic notices, manual settings path) and collapsible guided HAL migration flow in Settings › Audio (shown only when DriverKit is bundled/active so HAL-only builds remain unchanged and never instantiate `AudioExtensionManager.shared`); updated audio readiness pills to use `effectiveAudioDriverReady` / `effectiveAudioDriverLoaded`. Reviewed via Better Design (`get-ui-principle`, `get-ux-principle`, `get-review-rules`, `check-comprehension`: 0 critical/serious findings).
+- `Tests/Unit/WDHostCoreTests/AudioExtensionStateTests.swift` & `AudioMigrationGuideTests.swift`: added unit tests for `active == bundled`, all 7 UI presentation states, active-session guards, DriverKit-only readiness, and all 5 guided-migration gates (including Skip Microphone).
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings) and `swift test` (335 tests, 0 failures, 0 warnings).
+
+
+## CHANGE ID: P1-303 — Two-step first-run onboarding state machine, launch/What's New gating, and English UI copy (K-021.1)
+
+**Files changed:** `Shared/HostCore/FirstRunOnboarding.swift` (new), `Tests/Unit/WDHostCoreTests/FirstRunOnboardingTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/FirstRunOnboarding.swift`: added pure `FirstRunStep` (`screenAccess`, `connectIPad`, `done`), `FirstRunReadiness` (live Screen Recording, `/Applications` banner check, 6-digit pairing code confirmation, and `firstFrameSent` completion trigger), `FirstRunLaunchPolicy` (never interrupts returning users with Screen Recording + paired iPad; never pops up iPad `WhatsNewSheet` on first run), and English-only `FirstRunCopy` (`P-043`; honest `"Mac screen is being sent to your iPad"` copy, free of acronyms, `P-002`/`P-011` terms, and em dashes).
+- `Tests/Unit/WDHostCoreTests/FirstRunOnboardingTests.swift`: added 4 unit tests covering live step transitions, returning-user launch bypass, iPad first-run What's New suppression vs upgrade display, and English copy invariants.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings) and `swift test` (341 tests, 0 failures, 0 warnings).
+
+
+## CHANGE ID: P1-304 — Two-step Mac Setup Assistant UI, live first-frame readiness, and English Screen Recording notice (K-021.2)
+
+**Files changed:** `macOSHost/Host/SetupAssistant.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/main.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `macOSHost/Host/SetupAssistant.swift`: replaced the 7-step Mac setup wizard with an English-only (`P-043`) 2-step split-screen macOS Setup Assistant (`860 × 540`) driven live by `FirstRunReadiness`:
+  - Left editorial column: upright `AppIcon` + `WiredDisplay` lockup, optional `/Applications` banner when launched outside `/Applications`, top-anchored step headline separated by generous whitespace from bottom-anchored body copy, micro-steps, macOS 27 Liquid Glass Capsule buttons (`SetupGlassButtonStyle`), and a 2-step progress indicator that animates to a green checklist icon (`checkmark.circle.fill` + `.symbolEffect(.bounce)`) as each step completes.
+  - Right animated stage: live status pill, subtle animated System Settings › Screen Recording preview using the runtime `CFBundleName` (`WiredDisplayHost`), extended-desktop Mac-to-iPad USB-C studio stage with per-device readiness strip (`Direct USB-C connection`), dead-center 3+3 6-digit pairing code verification view, and calm emerald Done state (`"Mac screen is being sent to your iPad"`, triggered only after `hasSentFirstVideoFrame == true`).
+  - Deferred Audio, Accessibility/Input, Microphone, Touch ID/Face ID, Camera, and Wi-Fi setup out of first-run onboarding.
+- `macOSHost/Host/HostController.swift`: added lock-guarded `hasSentFirstVideoFrame` (set on first `socket.sendVideo` send, reset in `stopVideo()`) and routed `.hostNotice` during Screen Recording wait through `FirstRunCopy.macScreenRecordingNoticeForIPad`.
+- `macOSHost/Host/main.swift`: wired `firstRunReadiness(fleet:)`, `showSetupAssistantIfNeeded()` using `FirstRunLaunchPolicy.shouldShowMacFirstRun`, and `--render-setup <dir>` live captures for all 5 states in Light & Dark modes.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (341 tests, 0 failures, 0 warnings), 10 Light/Dark live renders inspected, and Better Design `get-review-rules` + `check-comprehension` across all screens (0 critical, 0 serious).
+
+
+## CHANGE ID: P1-305 — Clean English iPad Welcome, single-surface Connect screen, first-run What's New suppression, and Liquid Glass Pairing buttons (K-021.3)
+
+**Files changed:** `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift`:
+  - `OnboardingView`: removed `(AES-256-GCM)` jargon and Wi-Fi mention from first-run Welcome copy, aligned the lock-shield symbol proportionally beside the description, and renamed the primary CTA from `"Continue"` to `"Connect to Mac"`.
+  - `StatusScreen`: fixed the first-run `WhatsNewSheet` interruption by stamping `lastSeenWhatsNewVersion = currentAppVersion` when completing Welcome for the first time and showing `WhatsNewSheet` automatically only on version upgrades (`!lastSeenWhatsNewVersion.isEmpty && lastSeenWhatsNewVersion != currentAppVersion`); auto-advances past Welcome when USB-C is already connecting/connected.
+  - `waitingHome` Connect Screen: replaced the 3 jargon-heavy feature cards (`OnboardingFeatureCard`) and `"Listening: USB-C · Wi-Fi"` pill with a single focused Connect guide card (proportional Mac-to-iPad USB-C hardware diagram + 2 numbered steps, or an actionable `"Action needed on your Mac"` notice card during `hostNotice`), clean Mac-neutral copy ready for the `K-026` multi-Mac slot without dead controls, and an on-demand `"Need help connecting?"` disclosure with `"Try Again"`.
+  - `PairingScreen`: tightened icon tile proportion (`64×64`), updated honest D-006 footnote (`"Touch, keyboard, and audio stay off until you turn them on."`), and upgraded `"Don’t Pair"` / `"Pair"` buttons to Liquid Glass capsule buttons matching the rest of the app.
+
+**Verified:** `xcodebuild -scheme WiredDisplayClient` (iOS Simulator SDK, `BUILD SUCCEEDED`), `swift test` (341 tests, 0 failures, 0 warnings), iPad Simulator Portrait & Landscape Light/Dark screenshots inspected, and Better Design `check-comprehension` across Welcome, Connect, and Pairing screens (0 critical, 0 serious).
+
+
+## CHANGE ID: P1-306 — Clearer Quick Audio Setup copy distinguishing Mac vs iPad sound and Mac Microphone permission vs iPad Microphone (K-021.4)
+
+**Files changed:** `macOSHost/Host/SettingsWindow.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `macOSHost/Host/SettingsWindow.swift`: polished `Quick Audio Setup (3 Steps)` and `iPad Audio Stream` copy to remove loopback/quarantine jargon, show clearly whether sound is currently playing on `Mac` or `iPad`, explicitly separate `Mac Microphone permission` from `iPad Microphone`, and use `effectiveAudioDriverReady` on Step 1 so DriverKit-only setups also show ready while leaving all `K-010 B1` M1–M3 guards untouched.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings) and `swift test` (341 tests, 0 failures, 0 warnings).
+
+
+## CHANGE ID: P1-316 — Shared Clipboard starts off for new installs; earlier installs keep it on (P-050, audit B05b-03)
+
+**Files changed:** new `Shared/HostCore/ClipboardSyncDefault.swift`, new `Tests/Unit/WDHostCoreTests/ClipboardSyncDefaultTests.swift`, `macOSHost/Host/ClipboardSync.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/main.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- Owner decision P-050: Shared Clipboard is off by default. It was the only cross-device data path that started on; text copied from a terminal, editor or browser carries no password-manager marker and was sent to the paired device.
+- `ClipboardSyncDefault` (WDHostCore) decides the starting value once: off when no choice is stored and nothing from an earlier version is in the app's defaults, on when an earlier version ran (it had Shared Clipboard on by default), unchanged when a choice is stored.
+- `ClipboardSync.applyLaunchDefault()` runs first in the host's launch path, before anything else writes defaults, and stores that value. The three `?? true` fallbacks now use `ClipboardSyncDefault.newInstall`.
+- The switch stays in Settings › Input › Cursor & Clipboard. Offering it in the Setup Assistant is a follow-up.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (345 tests, 0 failures, 0 warnings; 4 new `ClipboardSyncDefaultTests`). Not checked yet: a fresh-account launch and an upgrade launch of the installed app.
+
+
+## CHANGE ID: P1-317 — The Android client stays off GitHub while it is on hold (K-043, P-052)
+
+**Files changed:** `scripts/publish-public.sh`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `scripts/publish-public.sh` now leaves `AndroidClient/` out of the public tree, next to `docs/evidence`. The Android client stays on local `main` and is developed locally only (owner, P-052: "folder android di github bisa kita hapus dulu aja. Biarkan development android nanti ya berjalan di lokal dl").
+- Nothing in the public tree depends on `AndroidClient/`: CI builds and tests only the Swift package, and the protocol vectors live in `Tests/Vectors`.
+
+**Verified:** `bash -n scripts/publish-public.sh`; the public tree built from `main` with the script's steps in a temporary index has no `AndroidClient/` path. Not run: the script itself (it pushes).
+
+
+## CHANGE ID: P1-318 — The Mac host no longer looks for Android devices (K-044, P-053)
+
+**Files changed:** `Package.swift`, `Shared/Transport/AdbClient.swift` (deleted), `Shared/Transport/AoaClient.swift` (deleted), `Shared/CAoaUSB/` (deleted), `Tests/Unit/WDTransportTests/AdbClientTests.swift` (deleted), `macOSHost/Host/HostFleet.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/main.swift`, `scripts/build-dmg.sh`, `docs/CHANGELOG.md`.
+
+**Change:**
+- Owner, P-053: "Hapus total dulu deh. Kita fixing dan focus ke ipad dulu hingga benar2 layak rilis baru nanti kita buat ulang".
+- The host no longer polls the local ADB server (`127.0.0.1:5037`) or scans USB for Android accessory (AOA) devices. The ADB client, the AOA client and its C bridge are removed, together with the ADB and AOA session paths in `HostController`, the device scan in `HostFleet`, and the "Android USB-C Devices" card in Settings > General.
+- This closes audit finding CL-017 (K-041): a local process could pose as the ADB server and be treated as a cabled device.
+- The DMG read-me and guide written by `build-dmg.sh` no longer mention Android.
+- Unchanged: the wire protocol and its vectors (`Tests/Vectors`, `docs/ANDROID_COMPATIBILITY.md`), so a future Android client can be rebuilt against the same protocol. A stale `aoaApprovedSerials` preference from earlier builds is ignored.
+
+**Verified:** `swift build` (0 warnings) and `swift test` (338 tests, 0 failures; 341 before, minus the 3 removed ADB tests); `bash -n scripts/build-dmg.sh`. Not run: the installed app with an iPad over USB-C and over Wi-Fi.
+
+
+## CHANGE ID: P1-307 — Multi-Mac Switcher on iPad (K-026), Optional Mac Hot Corners for mouse/trackpad, and 2-Layer Adaptive Resolution
+
+**Files changed:**
+- Multi-Mac Switcher (`K-026`): `Shared/Session/TrustStore.swift`, `Shared/Session/TargetMacPolicy.swift`, `Tests/Unit/WDSessionTests/TargetMacPolicyTests.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientSession.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientApp.swift`, `macOSHost/Host/HostController.swift`.
+- Optional Mac Hot Corners (mouse/trackpad fullscreen-only): `Shared/HostCore/PointerDelta.swift`, `Shared/HostCore/HotCornerPolicy.swift`, `Tests/Unit/WDHostCoreTests/PointerDeltaTests.swift`, `Tests/Unit/WDHostCoreTests/HotCornerPolicyTests.swift`, `macOSHost/Host/HotCornerBridge.swift`, `macOSHost/Host/InputInjector.swift`, `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/main.swift`, `iPadOSClient/WiredDisplayClient/Sources/VideoView.swift`.
+- 2-Layer Adaptive Resolution (iPadOS multi-window + Wi-Fi congestion scaling): `Shared/HostCore/ViewportPolicy.swift`, `Shared/HostCore/StreamScalePolicy.swift`, `Tests/Unit/WDHostCoreTests/ViewportPolicyTests.swift`, `Tests/Unit/WDHostCoreTests/StreamScalePolicyTests.swift`, `Shared/Session/Messages.swift`, `macOSHost/Display/CVirtualDisplay/include/WDVirtualDisplayShim.h`, `macOSHost/Display/CVirtualDisplay/WDVirtualDisplayShim.m`, `macOSHost/Host/VirtualDisplayController.swift`, `macOSHost/Probes/wd-vdisplay-probe/main.swift`, `iPadOSClient/WiredDisplayClient/Sources/MetalVideoRenderer.swift`, `iPadOSClient/WiredDisplayClient/WiredDisplayClient.xcodeproj/project.pbxproj`.
+
+**Change:**
+- **Multi-Mac Switcher (`K-026`, `P-040` / `P-045`):**
+  - Added pure `TargetMacPolicy` state machine (`.auto`, `.idle`, `.specific`, `.pairNewOverUSB`), verified `authProof` availability TTL (15 s), Keychain-first `TrustStore.remove(fingerprint:) throws`, `rename(fingerprint:to:)`, `lastConnected`, pre-Hello rejection with calm host backoff (4 s / 8 s), and silent `.idle` probe handling.
+  - Built native `MacDeckView` 360° orbital deck on iPad (instant flanking-card tap + horizontal swipe, bottom-anchored Customize Card sheet with Rename / 10 Infused Glass tints + native Color Wheel / SF Symbols + Emoji / Remove Mac, stacked Connecting sheet preserving 1:1 `WarpTunnel` + `HeroIconDeparture` transition, and ≤ 2-tap `Switch Mac` in Controls).
+- **Optional Mac Hot Corners (mouse/trackpad only):**
+  - Added `PointerDelta` (`.mouseEventDeltaX`/`.mouseEventDeltaY` + outward corner pressure) and `HotCornerBridge` reading `com.apple.dock` (`wvous-*-corner` & modifier flags) with 80 ms dwell, 12 pt hysteresis, and 0.6 s cooldown.
+  - Gated behind an off-by-default **Mac Hot Corners (Optional)** toggle in Settings → Input and Menu-bar Panel → Input, plus a fullscreen-only corner clamp guard in `VideoView` so iPadOS multi-window resize handles never conflict; touch and Apple Pencil are untouched.
+- **2-Layer Adaptive Resolution (zero steady-state USB-C impact):**
+  - **Layer 1 (Adaptive Viewport):** enabled `INFOPLIST_KEY_UIRequiresFullScreen = NO`, added `.viewportSize` control tag (v6 compatible), 300 ms debounced viewport reporting using `screen.bounds * screen.scale` (preserving iPadOS Display Zoom: More Space `3180×2384 px` / `1590×1192 pt`), `.ignoresSafeArea(.keyboard)`, `maxPixelsHint` (4096 px) descriptor headroom, latest-wins coalescing on `videoQueue`, and `ViewportPolicy` enforcing the hardware-verified macOS 27 2x HiDPI floor (`>= 1280×1200 px`, multiple of 4, scale-up capped at `3440 px`).
+  - **Layer 2 (Wi-Fi Adaptive Stream Resolution):** added `StreamScalePolicy` (`100% / 75% / 60%` with 3 s downgrade / 12 s upgrade hysteresis and 8 s cooldown, hard-bypassed on USB-C), direct NV12 capture when `< 100%`, `.streamScale` control tag, and `MetalVideoRenderer` guards (keep native `drawableSize`, disable overscale sharpening, fast bilinear upscaling, plus `formatGeneration` fence and `decodeFailures.reset()`).
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (100% pass including 12 `TargetMacPolicyTests`, 10 `PointerDelta`/`HotCornerPolicy` tests, 14 `ViewportPolicy`/`StreamScalePolicy` tests, and all protocol v6 golden vectors), `xcodebuild -scheme WiredDisplayClient` (`BUILD SUCCEEDED`), and real-hardware macOS 27 + iPadOS 26 verification (in-place multi-window resizes 78–280 ms, 0 dropped frames, 1.1–1.8 ms RTT, More Space `1590×1192 pt` preserved).
+
+
+## CHANGE ID: P1-308 — BrightnessKeys tap priority & F1/F2 support, Follow Display Position acoustic placement, upgraded Mac/iPad DSP, and per-unit friendly speaker test
+
+**Files changed:** `macOSHost/Host/BrightnessKeys.swift`, `Shared/HostCore/AcousticStage.swift`, `Tests/Unit/WDHostCoreTests/AcousticStageTests.swift`, `macOSHost/Host/HostAudioBridge.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/HostFleet.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/main.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- **Brightness Keys (`BrightnessKeys.swift`, `HostController.swift`):**
+  - Added `reclaimHead()` to re-insert the `.cghidEventTap` at `.headInsertEventTap` whenever an iPad display comes online or competing brightness utilities (`BetterDisplay`, `MonitorControl`, `Lunar`) launch afterwards.
+  - Added `F1` (`122`) / `F2` (`120`) key-code handling (for compact keyboards using `Fn+1`/`Fn+2`, ignoring `Cmd`/`Ctrl` combos while supporting `Option+Shift` fine steps).
+- **Audio DSP & Per-Device Profiles (`AcousticStage.swift`, `HostAudioBridge.swift`, `ClientAudio.swift`):**
+  - Added `StereoEnvelopeLimiter` (RT-safe, 0 ms latency, stereo-linked 0.5 ms attack / 60 ms release + 0.96–0.995 safety catch) replacing per-sample `tanh` distortion on both Mac mirror and iPad speaker paths.
+  - Added `IPadSpeakerProfile` (`proQuadSpeaker`, `airAndStandardStereo`, `miniCompactStereo`, auto-classified from iPad model identity with `mini`/`air` checked before `pro`) and stateful `IPadStageDSP` with complementary voicing (sub-rumble HPF, subtle warmth, gentle mid lift @ 1.35 kHz, silky air @ 9.5 kHz, bass-tight `< 120 Hz` mono + `+20%` wide stage `> 220 Hz`, `SubtleMicroSpace` `-20 dB` 7/11 ms early reflection, `< 1.2 kHz` low-pass crossfeed for `Left`/`Right`, and TPDF dither).
+  - Updated `AcousticStageDSP` Mac profiles with complementary warm body (`+1.6 dB @ 160 Hz`), gentle chassis trim (`-0.4 dB @ 330 Hz`), `< 1.2 kHz` crossfeed, and `StereoEnvelopeLimiter`.
+  - Switched iPad speaker-only `AVAudioSession` mode from `.default` to `.moviePlayback` in `ClientAudio.swift` (keeping `.videoChat` when microphone is active).
+- **Follow Display Position & Per-Unit Speaker Test (`AcousticStage.swift`, `HostController.swift`, `HostAudioBridge.swift`, `StatusPanel.swift`, `SettingsWindow.swift`):**
+  - Added `SpeakerPlacement.belowMac`, `SpeakerPlacement.from(displayPosition:)`, and `Follow Display` toggle in the 4-way interactive `AcousticPlacementMap` (`Above / Below / Left / Right`) with automatic real-time tracking of Extended Display arrangement and graceful headless fallback.
+  - Replaced the clinical sine test tone with `generatePerUnitTestSequence`: friendly warm marimba/bell chimes playing **Mac Speaker solo → iPad Left → iPad Right → Combined Mac + iPad chord**.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings), `swift test` (100% pass including 8/8 `AcousticStageTests`), `scripts/build-host-app.sh` + `scripts/install-ipad-app.sh` (`BUILD SUCCEEDED`), and live hardware listening & brightness-key verification on macOS 27 + iPad Air 13-inch (M2).
+
+
+
+## CHANGE ID: P1-309 — Clean 200 Hz acoustic crossover, perceptual audio volume curve, and Metal gradient debanding + IGN dithering
+
+**Files changed:** `Shared/HostCore/AcousticStage.swift`, `Tests/Unit/WDHostCoreTests/AcousticStageTests.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `MacVirtualDevices/AudioDriver/WiredDisplayAudio.c`, `MacVirtualDevices/AudioDriverKit/LoopbackRing.hpp`, `Tests/Unit/WDLoopbackRingTests/LoopbackRingTests.swift`, `iPadOSClient/WiredDisplayClient/Sources/MetalVideoRenderer.swift`, `iPadOSClient/WiredDisplayClient/Sources/VideoView.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- **200 Hz 2-Way Acoustic Crossover (`AcousticStage.swift`, `ClientAudio.swift`, `AcousticStageTests.swift`):**
+  - Reverted iPad `AVAudioSession` speaker-only mode back to `.default` (avoiding Apple's stacked V-shape `.moviePlayback` EQ) and removed `SubtleMicroSpace` cross-channel delay smear.
+  - Tuned Mac (`AcousticStageDSP`) and iPad (`IPadStageDSP`) into a mathematically flat 2-way acoustic crossover around `200 Hz`: Mac handles clean `80–200 Hz` bass foundation with `-3.5 dB @ 320 Hz` (`Q = 0.75`) cabinet mud clearance and `-8.5 dB > 750 Hz` roll-off (scaled across all Mac profiles); iPad uses complementary `140–165 Hz` HPF, `-2.0 dB @ 280 Hz` mud cut, `+1.3` to `+1.6 dB @ 1.7 kHz` (`Q = 0.90`) vocal/mid presence, `-1.6` to `-2.0 dB @ 6.8 kHz` high tame, and crisp pure-M/S stereo separation (`< 180 Hz` Side `-72%`, `> 240 Hz` Side `+38%`).
+- **Perceptual Volume Curve (`WiredDisplayAudio.c`, `LoopbackRing.hpp`, `LoopbackRingTests.swift`):**
+  - Replaced the `-64…0 dB` linear-dB slider taper (where 20% = `-51.2 dB` / 0.28% amplitude and 50% = `-32 dB` / 2.5% amplitude) with an exact-invertible perceptual quadratic amplitude curve over `-48…0 dB` (`20% -> -27.2 dB`, `50% -> -11.9 dB`, `100% -> 0 dB`, `0% -> 0.0` silence) matching macOS built-in speaker loudness on both HAL and AudioDriverKit backends.
+- **Metal Gradient Debanding & IGN Dithering (`MetalVideoRenderer.swift`, `VideoView.swift`):**
+  - Wired `VideoView.smoothGradients` to `MetalVideoRenderer` (previously only applied to legacy `AVSampleBufferDisplayLayer`, leaving Metal overlay scanout undithered).
+  - Added a 4-tap rotated-grid edge-preserving micro-deband (`20 px` Retina radius, strictly gated at `3.2/255` luma/chroma delta so text, icons, and hairlines stay 100% bit-exact sharp) plus triangular-PDF Interleaved Gradient Noise dithering (`±1/255`, preserving pure OLED black and pure white) in `fmain` while keeping `layer.isOpaque = true`.
+
+**Verified:** `swift test` (100% pass including updated `AcousticStageTests` and `LoopbackRingTests` perceptual curve & round-trip checks), `scripts/build-host-app.sh` + `scripts/install-ipad-app.sh` (`BUILD SUCCEEDED`), and live hardware listening, volume-slider, and dark-blur gradient verification on macOS 27 + iPadOS 26.
+
+
+## CHANGE ID: P1-310 — Fix source-build Keychain re-pairing (BUG-042), Wi-Fi AWDL stall loop + Auto-upgrade toggle (BUG-043), and dry-vocal stereo width
+
+**Files changed:** `Shared/Session/TrustStore.swift`, `Shared/HostCore/WiFiConnectionPriority.swift`, `Tests/Unit/WDHostCoreTests/WiFiConnectionPriorityTests.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/main.swift`, `Shared/HostCore/AcousticStage.swift`, `docs/BUG_LOG.md`, `docs/CHANGELOG.md`.
+
+**Change:**
+- **Source-build Keychain Persistence (`BUG-042`, `TrustStore.swift`):**
+  - Added `KeychainStorage.hasDataProtectionEntitlement` (checked once via `SecCodeCopySelf` + `SecCodeCopySigningInformation` for `com.apple.application-identifier`, `keychain-access-groups`, or `com.apple.security.application-groups`).
+  - Provisioned release builds remain exclusively on Data Protection Keychain (preventing blocking login Keychain ACL dialogs on headless Macs), while source/ad-hoc builds without a provisioning profile consistently read and write the legacy login Keychain instead of regenerating identity and re-pairing on every USB-C connection.
+- **Direct Wi-Fi (`awdl0`) Stall Backoff & Setting (`BUG-043`, `WiFiConnectionPriority.swift`, `HostController.swift`, `SettingsWindow.swift`, `StatusPanel.swift`, `main.swift`):**
+  - Added pure, unit-tested `DirectWiFiUpgradePolicy` with exponential backoff (`5 min -> 15 min -> 30 min`, reset after `>= 10 min` stable session; intentional teardowns such as USB-C plug-in, Mac sleep, or stopping are not penalized).
+  - Updated `runWiFiSession` to return its close reason so 6 s AWDL stalls (`no traffic from client for 6 s`) and short-lived drops engage cooldown instead of resetting it.
+  - Updated `WiFiConnectionPriority.shouldWaitForDirect` and `attempts(for:preferDirect:)` to skip the 3 s AWDL discovery grace and prefer router Wi-Fi (`en1`) first while cooldown is active or auto-upgrade is disabled.
+  - Added an **Auto-upgrade to Direct Wi-Fi** toggle under **Settings → General → Connection & Paired Devices** (visible when Wi-Fi is enabled; default on).
+- **Vocal Stereo Width Refinement (`AcousticStage.swift`):**
+  - Dialed iPad M/S Side boost from `+38% (> 240 Hz)` down to `+14% (> 450 Hz)` (with `< 160 Hz` bass Side `-65%`) so center vocals stay dry and intimate without exaggerating vocal room reverb.
+
+**Verified:** `swift test` (100% pass including new `DirectWiFiUpgradePolicy` & `WiFiConnectionPriority` tests), `scripts/build-host-app.sh` (`BUILD SUCCEEDED`), and restarted `/Applications/WiredDisplayHost.app`.
+
+
+## CHANGE ID: P1-311 — Sidecar-style 5-step Retina scaling ladder, exact 1:1 iPad Pro 13" M4 Larger alignment, opt-in refreshDeadline A/B flag & 120 Hz capture telemetry (K-035, Discussion #5)
+
+**Files changed:** `Shared/HostCore/DisplaySpace.swift`, `Shared/Session/Messages.swift`, `macOSHost/Display/CVirtualDisplay/include/WDVirtualDisplayShim.h`, `macOSHost/Display/CVirtualDisplay/WDVirtualDisplayShim.m`, `macOSHost/Host/VirtualDisplayController.swift`, `macOSHost/Host/CaptureEngine.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/main.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientSession.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift`, `Tests/Unit/WDHostCoreTests/HostCoreTests.swift`, `Tests/Unit/CVirtualDisplayTests/ShimTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/DisplaySpace.swift`: expanded `DisplaySpace` to a 5-step Retina HiDPI ladder (`Largest` 0.75×, `Larger` 0.86×, `Default` 1.0×, `More` 1.125×, `Most` 1.25× — capped at `1.25×` so max framebuffer/GPU/encode workload never increases, while `Largest` encodes 56% pixels 1:1 native for lower latency); added `exactLargerPointSize` snap so iPad Pro 13" M4 (`3200×2400` / `2400×3200` under iPadOS Display Zoom: More Space) maps `Larger` to exact physical `@2x` `1376×1032` / `1032×1376 pt` (`2752×2064` / `2064×2752 px`) instead of `1374×1030 pt`, matching `MetalVideoRenderer.desiredDrawableSize` for true 1:1 physical pixel scanout while keeping iPad Pro 12.9" / iPad Air 13" (`3180×2384` → `1366×1024 pt`) unchanged.
+- `Shared/Session/Messages.swift`, `HostController.swift`, `ClientSession.swift`: allowed `.displaySpace(4)` (`Largest`) with 100% backward compatibility for older TestFlight iPad clients (host never sends `.displaySpace(4)` to legacy clients; newer iPad clients accept `0...4` and infer `Largest` from `streamConfig` ratio `< 0.80×`).
+- `SettingsWindow.swift`, `ClientUI.swift`, `main.swift`: added the 5th `Largest Text` tile to `DisplaySpaceVisualPicker` in macOS Settings, `Largest` segment to iPad Controls `Display Space`, and `--space largest` CLI support.
+- `WDVirtualDisplayShim.h` / `WDVirtualDisplayShim.m` / `VirtualDisplayController.swift` / `HostController.swift` / `main.swift`: added opt-in ABI-checked `refreshDeadline` (`--refresh-deadline <ms>`, default unset, `v24@0:8d16` matching Sidecar macOS 27.3's `0.004` s) for 60/120 Hz WindowServer pacing A/B tests.
+- `CaptureEngine.swift`: replaced the hardcoded `16.67 ms` threshold in the 5-second `capture callback` log with the actual stream frame budget (`1000.0 / Double(max(fps, 1))`, e.g. `8.33 ms` at 120 Hz).
+- `Tests/Unit/WDHostCoreTests/HostCoreTests.swift` & `Tests/Unit/CVirtualDisplayTests/ShimTests.swift`: added unit tests for 5-step `DisplaySpace` (`Largest` + exact 1:1 M4/Air alignment) and `refreshDeadline` validation.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings); `swift test` (all test suites passed, 0 failures); `xcodebuild -scheme WiredDisplayClient -destination generic/platform=iOS -configuration Release CODE_SIGNING_ALLOWED=NO build` (`BUILD SUCCEEDED`); isolated 120 Hz `2752×2064` `160 Mbps` VideoToolbox benchmark on Apple M6 / macOS 27.3 (`Ultra 4:4:4/10` depth-1 sync `116.5 fps`, `p50 7.3 ms`, `max 8.0 ms`; `Larger 0.86×` `p50 5.6 ms`; `Largest 0.75×` `p50 4.6 ms`). Not run yet: live physical ProMotion 120 Hz A/B test with `--refresh-deadline 4` vs unset.
+
+
+## CHANGE ID: P1-312 — Exact 1:1 physical-panel snap for 11-inch iPads (Display Zoom: More Space) and iPad mini odd-point HiDPI Default (K-035)
+
+**Files changed:** `Shared/HostCore/DisplaySpace.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientApp.swift`, `Tests/Unit/WDHostCoreTests/HostCoreTests.swift`, `docs/CHANGELOG.md`.
+
+**Change:**
+- `Shared/HostCore/DisplaySpace.swift`:
+  - Extended `exactLargerPointSize` with all 11-inch iPad Display Zoom *More Space* backing resolutions verified against Apple's iPadOS 27.2 `libMobileGestalt.dylib` table: iPad Pro 11" M4/M5 (`2816×1940` → `1210×834 pt` = `2420×1668 px`), iPad Pro 11" 1st–4th gen / M1–M2 (`2778×1940` → `1194×834 pt` = `2388×1668 px`), and iPad Air 11" 5th gen / M2–M4 (`2746×1908` → `1180×820 pt` = `2360×1640 px`), both landscape and portrait.
+  - Updated `modeSizes` so `.native` (`Default`) at `@2x` HiDPI uses exact `panelWidth / 2 × panelHeight / 2` points when panel pixels are even. This fixes iPad mini 6 / A17 Pro (`2266×1488 px` → `1133×744 pt` instead of rounding up to `1134×744 pt` = `2268×1488 px`, which previously forced a 2 px GPU downscale on every frame), as well as odd-point *More Space* defaults on 11-inch Pro M1/M2 (`1389×970 pt`) and Air 11" (`1373×954 pt`). Verified live on macOS 27.3 `CGVirtualDisplay` (`1133×744` & `744×1133` both come online at exact `2266×1488` / `1488×2266` pixels).
+- `iPadOSClient/WiredDisplayClient/Sources/ClientApp.swift`: added `iPad19,1` / `iPad19,2` (iPad mini A20 Pro, `2316×1512`) to the `326 PPI` list in `pixelsPerInch()`.
+- `Tests/Unit/WDHostCoreTests/HostCoreTests.swift`: added landscape and portrait unit tests for 11-inch Pro M4/M5, 11-inch Pro M1/M2, 11-inch Air M1–M4, iPad mini 6 / A17 Pro, and iPad mini A20 Pro.
+
+**Verified:** `swift build --product WiredDisplayHost` (0 warnings); `swift test` (all test suites passed, 0 failures); `xcodebuild -scheme WiredDisplayClient -destination generic/platform=iOS -configuration Release CODE_SIGNING_ALLOWED=NO build` (`BUILD SUCCEEDED`); live `CGVirtualDisplay` test on macOS 27.3 confirming odd `@2x` point sides (`1133×744` & `744×1133`) produce exact `2266×1488` / `1488×2266` pixels.
+
+## CHANGE ID: P1-319 — A held Command key and an unknown lock state no longer let iPad keys through (K-046, audit CR-034, CR-019)
+
+**Files changed:** `Shared/Session/ShortcutRemapper.swift`, `iPadOSClient/WiredDisplayClient/Sources/VideoView.swift`, `Shared/HostCore/SessionSnapshot.swift` (new), `macOSHost/Host/PowerMonitor.swift`, `Tests/Unit/WDSessionTests/SecureChannelTests.swift`, `Tests/Unit/WDHostCoreTests/SessionSnapshotTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- CR-034 (iPad): turning "Control as Command shortcuts" off while Control-Tab was held left the Command key the Mac received held down, so the next key became a Command shortcut (for example Command-Q). The new `ChordKeyRouter` reads the setting when the first key of a chord goes down and keeps it until every key is up, so the Command release always reaches the Mac. A change made while keys are held applies to the next chord.
+- CR-019 (Mac): when `CGSessionCopyCurrentDictionary()` returned nil, the host treated the Mac as unlocked and let iPad keys and clicks through while the Mac was locked. The new `SessionSnapshot` treats nil as unknown: the 2-second check keeps the last lock state, and at launch the host drops iPad input until macOS answers or a session notification arrives. It does not report a lock to the iPad on a guess. A dictionary without the lock key still means unlocked. The lock screen still needed the Mac password before this fix.
+
+**Verified:** `swift build --product WiredDisplayHost`; `swift test` (352 tests, 0 failures; 10 new: 4 for the router, 6 for the session snapshot); the iPad app builds for the iOS Simulator (unsigned). Not run: a Magic Keyboard on the iPad toggling the setting mid-chord, and the host on a locked Mac.
+
+
+## CHANGE ID: P1-320 — A stalled iPad decoder, a lost encoder output, a failed audio start and a closed socket now recover cleanly (K-046, audit CR-005, CR-009, CR-013, CR-015)
+
+**Files changed:** `Shared/Session/DecodeBacklog.swift`, `iPadOSClient/WiredDisplayClient/Sources/MetalVideoRenderer.swift`, `Shared/HostCore/EncodeFailureRecovery.swift` (new), `macOSHost/Host/VideoEncoder.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `Shared/HostCore/FirstFrameMark.swift` (new), `macOSHost/Host/HostController.swift`, `Tests/Unit/WDSessionTests/DecodeBacklogTests.swift`, `Tests/Unit/WDHostCoreTests/EncodeFailureRecoveryTests.swift` (new), `Tests/Unit/WDHostCoreTests/FirstFrameMarkTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- CR-005 (iPad): frames waiting for the decoder are now held by admission token in `PendingDecodeQueue`. When a keyframe overtakes queued frames, they are freed at once. Before, each queued frame stayed in memory until a stalled decoder reached it, so memory grew by one keyframe per keyframe request.
+- CR-009 (Mac): when VideoToolbox reports a failure only in the output callback (encoder error, no output for a requested keyframe, or a frame that cannot be packaged), the encoder now asks for a new keyframe. Before, the request had already been cleared, so the iPad could keep a broken picture, or the desktop image after the black frame sent on lock was lost. `EncodeFailureRecovery` ignores superseded lanes and spaces requests at least 250 ms apart.
+- CR-013 (iPad): a terminal audio start failure now releases the audio session like turning audio off, so other apps' playback resumes. Transient retries keep the session.
+- CR-015 (Mac): "first frame sent", used by setup guidance, now counts only frames the transport accepted, and only for the current video session (`FirstFrameMark`). A closed socket or a late callback from an ended session no longer marks it.
+- Not in this change: CR-006 and CR-008. Uncommitted K-038 work in the Codex worktree already changes the same code (frame generations in `VideoEncoder` and `MetalVideoRenderer`); they are finished with K-038 so the two do not conflict.
+
+**Verified:** `swift build --product WiredDisplayHost`; `swift test` (360 tests, 0 failures; 8 new); the iPad app builds for the iOS Simulator (unsigned). Not run: a stalled decoder on a device, a forced encoder failure, an audio start failure, setup guidance with a disconnect during the first frame.
+
+
+## CHANGE ID: P1-321 — iPad camera and microphone consent is per Mac and per foreground period; files go only to the device chosen for them (K-048, P-057, audit CR-035, CR-037, CR-038, CR-057)
+
+**Files changed:** `Shared/Session/CaptureConsent.swift` (new), `Shared/Session/RecipientBinding.swift` (new), `iPadOSClient/WiredDisplayClient/Sources/ClientApp.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientSession.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift`, `macOSHost/Host/main.swift`, `macOSHost/Host/HostFleet.swift`, `macOSHost/Host/HostController.swift`, `Tests/Unit/WDSessionTests/CaptureConsentTests.swift` (new), `Tests/Unit/WDSessionTests/RecipientBindingTests.swift` (new), `docs/CHANGELOG.md`.
+
+**Change:**
+- Owner, P-057 ("Setuju"): the iPad camera and microphone apply only to the Mac they were turned on for, and only while WiredDisplay stays in front. Switching to another Mac, relaunching the app or moving it to the background turns them off; the user turns them on again from the iPad.
+- `CaptureConsent` keeps each grant with the Mac's fingerprint. Turning a device on while no Mac is connected applies it to the next Mac that connects. The Mac session callback now carries the Mac's fingerprint.
+- CR-037: a device waiting for a Mac now shows its switch on, with "Starts when a Mac connects", so it can be turned off. Before, the switch showed off while the request stayed queued.
+- CR-035: moving the app to the background stops the microphone and drops a pending microphone permission prompt, so a late grant no longer starts capture in the background. Mac audio on the iPad speaker keeps playing in the background as before.
+- A camera turned on while no Mac was connected now asks for camera permission when the Mac connects, instead of staying off.
+- CR-038 (iPad) and CR-057 (Mac): the file and photo pickers record the device connected when they open (`RecipientBinding`). If another device, or none, is connected when the user confirms, nothing is sent and "Not Sent" explains why. The iPad Photos button now opens the picker through `.photosPicker` so the recipient is recorded on tap.
+
+**Verified:** `swift build --product WiredDisplayHost`; `swift test` (386 tests, 0 failures; 8 new); the iPad app builds for the iOS Simulator (unsigned). Not run: camera and microphone with two paired Macs, background and return, and sending a file while switching Macs or iPads.
+
+
+## CHANGE ID: P1-322 — Remaining product fixes from audit K-041: audio after stop, diagnostics, install scripts, panel checks and smaller host fixes (K-048, audit CR-012, CR-020, CR-021, CR-023, CR-042, CR-043, CR-044, CR-055, CR-056, CR-058, B05b-02, CL-003, CL-013, CL-015, CL-022)
+
+**Files changed:** `macOSHost/Host/HostAudioBridge.swift`, `iPadOSClient/WiredDisplayClient/Sources/ClientAudio.swift`, `macOSHost/Host/main.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/InputInjector.swift`, `macOSHost/Host/CursorEcho.swift`, `macOSHost/Host/HostController.swift`, `macOSHost/Host/SetupAssistant.swift`, `Shared/Session/FileTransferSupport.swift`, `Tests/Unit/WDSessionTests/SecureChannelTests.swift`, `scripts/build-dmg.sh`, `scripts/build-host-app.sh`, `SECURITY.md`, `docs/CHANGELOG.md`.
+
+**Change:**
+- Audio:
+  - CR-021: stopping the iPad speaker discards the Mac audio still buffered, and a sender from an earlier start sends nothing more.
+  - CR-012: the same applies to the iPad microphone.
+  - CR-023: the speaker check in the host log now also counts IO cycles dropped while the sender held the buffer.
+- CR-056: Copy Diagnostics writes a fixed state label ("Pairing", "Streaming"), never the pairing code, the iPad name or error text.
+- Input:
+  - CL-015: a held key stops repeating as soon as the Mac locks or sleeps, before the lock reaches the session.
+  - CL-022: quitting by signal (SIGTERM, SIGINT) waits up to 1 s, as Quit does, so held keys and buttons are released on the Mac first.
+- Files from the iPad (CL-003):
+  - received files are marked as downloaded (quarantine), as Safari and AirDrop do;
+  - file names lose Unicode format characters, such as right-to-left overrides and zero-width characters.
+- Host:
+  - CR-020: a cursor image that fails to convert is tried again on the next poll.
+  - CR-058: "Relaunch" keeps the app running and explains, if the helper that reopens it cannot start.
+  - CR-055: the Setup Assistant says "Connected" instead of "Connected · USB-C", because Wi-Fi can finish setup too.
+- Scripts:
+  - CR-042: `build-dmg.sh` ejects its volume when a step fails while it is mounted.
+  - CR-043: `build-host-app.sh` and the audio driver installer copy to a staging folder first, so a failed copy leaves the installed app or driver in place.
+  - CR-044: the driver installer checks "iPad Speaker" and "iPad Microphone" separately.
+- Tooling (B05b-02): `--render-panel`, `--render-panel-live` and `--self-check-panel` capture the popover once instead of seven identical captures labelled as tabs. The self-check fails loudly if it finds no switch, and puts the pressed switch back by reading that switch.
+- CL-013: `SECURITY.md` now describes in-app updates as they work: a download that you choose, the checks before install, and the administrator prompt. The clipboard line now says the skipping happens on the Mac.
+
+**Verified:** `swift build --product WiredDisplayHost`; `swift test` (386 tests, 0 failures; 2 new filename checks); the iPad app builds for the iOS Simulator (unsigned); `bash -n` on both scripts and on the generated driver installer. Not run: audio stop and start on devices, the driver installer, a DMG build, a received app opening under Gatekeeper, and the panel tools.
+
+
+## CHANGE ID: P1-323 — Owner decisions P-058: Face ID key pinning, autofill limits, Wi-Fi approval confirmation, forget per iPad, pinned update team, clipboard follows the Mac, DriverKit gap silence (K-049, audit CL-002, CL-010, CL-011, CL-014, CL-016, CR-018, CR-046, CR-053, B05b-08)
+
+**Owner (P-058):** "CL-010: opsi perbaikan pertama / CL-011: setuju / CR-018: perbaiki / B05b-08: setuju / CL-002: setuju / CL-014: setuju / CL-016: setuju", and "CR-046 dan CR-053 juga setuju".
+
+**Change:**
+- CL-010, the iPad's Face ID / Touch ID key:
+  - The Mac saves the key with the iPad's identity the first time the iPad sends it (`BiometricKeyPin`, `TrustStore.biometricKey`).
+  - A different key later is not used until the user accepts it on the Mac ("has a new Face ID key").
+  - Until then, ssh-agent and password autofill approvals from that iPad stay off.
+- CL-011, password autofill in app sheets (System Settings, Passwords, Safari):
+  - It fills only a sheet with exactly one password field and no other text field, outside any web page, whose text names no website (`LocalAuthPolicy.allowsSheetAutofill`).
+  - The iPad prompt names the app that asks.
+  - The system's own authentication windows are unchanged.
+- B05b-08, "Allow Approvals Over Encrypted Wi-Fi":
+  - Turning it on shows what it allows and needs an administrator password. That creates a root-owned flag next to the Touch ID keys, which Uninstall removes.
+  - The switch is hidden until Touch ID is installed.
+  - Existing users who had it on must turn it on again.
+- CL-002, forgetting paired iPads:
+  - Settings can forget a single iPad.
+  - Forgetting ends that iPad's live session.
+  - After the user has forgotten any iPad, a new pairing always asks for the code, even with no iPad left.
+- CL-014, in-app updates:
+  - `build-host-app.sh` writes the Developer ID team into Info.plist (`WDUpdateTeamID`), reading it from the signing certificate, so no team ID is in the repository.
+  - An update must be signed by that team.
+  - Builds without it (local, ad-hoc or Apple Development) cannot install updates themselves.
+- CL-016, Shared Clipboard:
+  - The Mac tells the iPad whether Shared Clipboard is on, with the new control message `clipboardState`, sent at session start and on every change.
+  - The iPad sends copied text only while it is on, and skips items marked concealed, transient or from 1Password (`ClipboardPrivacy`).
+  - Older Macs never send the message, so an updated iPad sends nothing to them.
+- CR-018: the AudioDriverKit loopback ring writes silence over frames the producer skipped, so a gap no longer replays audio from one ring length (341 ms) earlier. The cost is bounded and needs no lock or allocation.
+- CR-046: `growth-metrics.py restore` also checks the backup's tables, columns and keys against its schema.
+- CR-053: the board (`papan.py`) stops with an error when git cannot list untracked files, instead of reading that as "no files". The same change was applied to the live board tool.
+- Docs: the guide (EN and ID), `FEATURES.md` and `SECURITY.md` updated to match.
+
+**Verified:**
+- `swift build --product WiredDisplayHost`.
+- `swift test`: 406 tests, 0 failures. 20 tests are new; the two ring-gap tests fail without the fix.
+- The iPad app builds for the iOS Simulator (unsigned).
+- Board tests 38/38 and growth tool tests 13/13.
+- `check-product-facts.py --online`: 0 errors.
+
+**Not run:**
+- Key change approval with a re-enrolled iPad.
+- Autofill against real sheets.
+- The administrator prompt for Wi-Fi approvals.
+- Forgetting and pairing again on devices.
+- An in-app update from a Developer ID build.
+- Clipboard with old and new Macs.
+- The DriverKit driver on hardware.
+
+## CHANGE ID: P1-324 — Remaining low-priority audit fixes without an owner decision: 10-bit colour, Command key, panel clean-up, Settings accessibility, tests, probes and tools (K-050)
+
+**Owner:** "Kerjakan yang tidak perlu izin dulu, lalu build dan pasang".
+
+**Change:**
+- Picture and input:
+  - CR-007: the iPad shader decodes 10-bit video with 10-bit black, white and chroma levels (`VideoRangeCoefficients`). Before, white came out about 0.99 instead of 1 on the 10-bit lanes.
+  - CR-011: a physical left Command held while Control stands in for Command is no longer released early on the Mac.
+  - CR-004: a frame is copied into a sample buffer only when every parsed range lies inside its bytes.
+- Audio:
+  - CR-022: the Both Speakers stereo test now plays on the Mac too when no Mac audio is playing. The tap starts for the test only, and the usual idle check stops it afterwards. While the test runs, that tap's own packets (silence) are dropped. The first build sent them too: they interleaved with the test tone, and the owner heard the test garbled ("audionya ancur"). After the fix the owner confirmed: "Sudah bersih".
+- iPad:
+  - CR-036: the motion probe judges each frame against the refresh rate of its own moment.
+  - CR-039: actor-isolation warnings in the board text and file sending are gone.
+- Mac panel and Settings:
+  - B05b-01: about 1,400 lines of unused panel views were removed. StatusPanel.swift went from 2,596 to about 1,200 lines.
+  - B05b-04: the panel and Settings share one audio-attention rule, one icon cache and one battery glyph. The Settings speaker-level slider uses the host's limit and 5 % steps.
+  - B05b-05: only `HostController` writes the "Hide iPad Controls button" setting.
+  - B05b-06: Settings counts any ready camera as ready, not only one with a fixed name.
+  - B05b-07: the Settings app icon is read from disk once. The Display pane animations play once when shown or changed instead of looping for as long as the pane is open.
+  - B05b-09: stale comments were corrected, and the Wi-Fi notice now says "4:4:4 presets use 4:2:0 over Wi-Fi."
+  - CL-023: every Settings switch and picker has a spoken name. The panel switch has one too, and a disabled switch ignores the VoiceOver action.
+- Tests:
+  - CR-049: the protocol vector helper rejects trailing bytes.
+  - CR-050: the tamper test checks the session ID, sequence, timestamp and ciphertext separately, each with its expected error.
+  - CR-051: the PAM message test compares the whole message.
+  - CR-052: two tests no longer trap on a short result.
+  - New: `VideoRangeCoefficientsTests` (3), `SampleBufferRangeTests` (1), and 2 Command-key tests.
+- Probes, benchmarks and tools:
+  - CR-024: `efr-444` rejects bad arguments and too few frames, and checks the decoder.
+  - CR-025: the `vtbench-444` chroma block starts at the same pixel as luma.
+  - CR-026: a TransportProbe retry can no longer restart the listener after a stop.
+  - CR-027: each TransportProbe launch gets its own log.
+  - CR-030: TransportProbe says when the finish marker could not be written, and lets the user try again.
+  - CR-028: `wd-vdisplay-probe` passes only after it sees the new display at the requested size, and fails on an unreadable display list.
+  - CR-029: `wd-usbmux-probe` reports the echo time and the parse time separately.
+  - CR-031: the quality capture script takes its device and folder from the environment, uses a folder per run, and stops on a failed capture.
+  - CR-032: the plateau measure counts the last run.
+  - CR-033: the paired image tools refuse images of different sizes.
+  - CR-040: the offline product-facts test no longer reaches GitHub.
+  - CR-041: pinch and rotate are now a separate claim, "implemented, not hardware-tested".
+  - CR-045: the legacy icon generator documents how to build it with the menu bar glyph, and it compiles.
+  - CR-047: in the growth metrics, a duplicate referrer or a malformed downloads answer fails only that source.
+  - CR-048: the test page shows frames per elapsed second.
+  - CR-054: when the board takes over work and copying the new files fails, it removes the half-made worktree. The saved copy is kept. The live board tool got the same fix.
+- Left for Codex: CR-001 and CR-010, which already have Codex candidate fixes; also CR-002 and CR-003.
+
+**Verification:**
+- `swift test`: 412 passed, 0 failed.
+- Builds:
+  - `swift build --product WiredDisplayHost` succeeded, and so did the two probes.
+  - The iPad app and the TransportProbe app both built (generic iOS Simulator).
+  - The 10-bit shader compiled with `xcrun metal`.
+- Scripts and tools:
+  - Board tests: 39/39. The new test fails without the fix.
+  - Growth tests: 14/14. Product-facts tests: 14/14.
+  - `check-product-facts.py --online`: 0 errors, 0 warnings.
+  - `efr-444` rejects a 5-frame run.
+  - The icon generator compiles and runs.
+
+**Device tests by the owner (2026-12-20):**
+- The stereo test with Both Speakers: "Sudah bersih".
+- 10-bit colour on the iPad in Ultra: "warna di mode ultra sepertinya baik2 aja".
+- Control+Tab with a Magic Keyboard: "control tab juga berjalan".
+- The menu-bar panel and Settings: "tampilan panel menu bar dan setting juga aman".
+
+**Not verified:** VoiceOver in Settings.
+
+## CHANGE ID: P1-325 — Auto-Fill works after an iPad Face ID unlock (owner decision P-059, assumption A-010)
+
+**Owner (P-059):** "Setelah login pertama".
+
+**Problem:** turning on Auto-Fill failed with "Could Not Save to Keychain" (OSStatus -25308, errSecInteractionNotAllowed).
+- The Mac had last been unlocked with the iPad's Face ID. That unlock does not open the Data Protection keychain, and the password was stored as readable only while that keychain is unlocked (WhenUnlocked).
+- Saving failed for that reason, and reading a saved password failed too.
+- Proven by the owner: after unlocking with the Mac password, Auto-Fill turned on ("Berhasil").
+
+**Change:**
+- The Mac login password for Auto-Fill is stored as `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. It is readable from the first Mac password after start-up, including after an iPad unlock and while the screen is locked. It is still never synced or moved to another Mac.
+- A password saved by an older build is moved to the new class the next time it is read.
+- When the keychain is still locked, the save error says to unlock the Mac once with its password (not the iPad).
+- The log says when the password is not readable yet.
+
+**Verification:** `swift build --product WiredDisplayHost` succeeded.
+
+**Device test:** after an iPad Face ID unlock, Auto-Fill filled the password. Owner: "Sudah terisi".
+
+## CHANGE ID: P1-326 — Auto-Fill fills the System Settings unlock sheet again (fix to CL-011 in P1-323)
+
+**Problem (owner report):** Auto-Fill did nothing in "Users & Groups is trying to unlock system settings", although it was turned on.
+- That sheet belongs to System Settings and shows the user name above the password.
+- P1-323 (CL-011) allowed no text field other than the password, so it refused the sheet silently.
+
+**Change:**
+- One other field is allowed: the user name of this Mac's account, short or full name, ignoring case and spaces (`LocalAuthPolicy.allowsSheetAutofill(plainTextFields:macUserNames:)`).
+- Any other field, two fields, an empty field or a web page still refuse the sheet.
+- A refused app sheet is now logged once per process, without field contents.
+
+**Correction to P1-325:**
+- The host log shows that the owner's "Sudah terisi" test at 17:09 was an administrator dialog that the WiredDisplayAuth plug-in approved with Face ID. It did not go through Auto-Fill.
+- So the Auto-Fill keychain change in P1-325 is not yet tested on the device.
+
+**Verification:** `SheetAutofillPolicyTests` 6/6, including a new user-name test. `swift build --build-tests` succeeded.
+
+**Device test:**
+- The owner's answer: "Sudah terisi".
+- Host log at 17:14: Auto-Fill detected the Users & Groups sheet, the iPad signature was verified, and the password was filled.
+- The last unlock before that was by iPad Face ID at 17:09. So P1-325, reading the keychain after an iPad unlock, is verified too.
+
+## CHANGE ID: P1-327 — iPad 0.5.19 (build 35) for internal TestFlight testing (K-051)
+
+**Owner:** "Mulai tahap 1". Stage 1 is a TestFlight build for internal testers only. It is not a GitHub release.
+
+**Change:**
+- `claude/k048-capture-consent` (P1-321 to P1-326) is merged into local `main`.
+- `CURRENT_PROJECT_VERSION` in the iPad project goes from 34 to 35.
+- `MARKETING_VERSION` goes from 0.5.18 to 0.5.19. Owner: "versinya ke 0.5.19 aja".
+- The Mac host version is unchanged.
+
+**Verification:** on the merged `main`, `swift build --build-tests` succeeded and `swift test` gave 413 passed, 0 failed.
+
+**Upload:** `xcodebuild -exportArchive` failed with "Failed to Use Accounts", even with the paid team signed in to Xcode as Admin. The owner uploaded the 0.5.19 (35) archive through Xcode Organizer. Owner: "test flight sudah naik ke app store connect".
+
+**Not part of this step:**
+- a public release, the Mac host version (still 0.5.18 build 34), What's New, the DMG, a GitHub push, Homebrew and the website;
+- Codex review, and the hardware tests for K-038, K-040 and K-026.
+
+## CHANGE ID: P1-328 — Release preparation for WiredDisplay 0.5.19 (build 35); nothing published (K-053)
+
+**Owner:** "Siapkan sekarang". This prepares the release. The public release waits for Codex's review and the owner's "yes".
+
+**Change:**
+- Mac host: `CFBundleShortVersionString` 0.5.19 and `CFBundleVersion` 35 in `scripts/build-host-app.sh`. The iPad was already 0.5.19 (35) (P1-327).
+- What's New, from this release's CHANGELOG entries (P1-265 to P1-327):
+  - Mac (`whatsNewItems`): display sizes, first setup, sound, Touch ID & Face ID, privacy & reliability.
+  - iPad (`WhatsNewSheet`): display sizes, camera and microphone per Mac, welcome, picture and sound.
+- Guide, in EN and ID: the iPad camera and microphone work only for the Mac they were turned on for and stop when WiredDisplay leaves the iPad screen (P1-321).
+- The issue template example version is now 0.5.19 (build 35).
+- Left out of What's New on purpose:
+  - Switching Macs from the iPad (K-026), not yet tested with two Macs.
+  - The opt-in AudioDriverKit driver (K-010).
+  - The 120 Hz refresh experiment (K-035).
+
+**Verification:**
+- `check-product-facts.py --online`: 0 errors. One warning: "latest release is 0.5.18, the source is 0.5.19", which is normal between releases.
+- `swift build --build-tests` succeeded, and `swift test` gave 413 passed, 0 failed.
+- The iPad app builds for the iOS Simulator.
+- The identifier scan of the working tree, using the list in LOCAL-HANDOVER and excluding `docs/evidence` and `AndroidClient`, found no hits.
+
+**Not done (release steps that need the owner):**
+- Codex review.
+- Hardware tests for K-038, K-040 and K-026, and the 20-cycle lock series.
+- Rendering the new What's New on a device.
+- The notarized DMG.
+- Publishing `public:main`, `gh release`, the Homebrew tap and the website.
+- `AGENTS.md` State.

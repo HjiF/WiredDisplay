@@ -3,6 +3,7 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import WDHostCore
 
 /// The devices published by WiredDisplayAudio.driver (D-017, D-032): two
 /// loopback channels, each split into a visible one-way device for apps and a
@@ -16,6 +17,42 @@ public enum WiredAudioDevice: String, CaseIterable, Sendable {
     case microphone = "dev.wireddisplay.audio.microphone"
     /// Output only, hidden: the host plays iPad microphone audio here.
     case microphoneFeed = "dev.wireddisplay.audio.microphone.feed"
+
+    /// Backend-agnostic device role corresponding to this device.
+    public var role: WiredAudioDeviceRole {
+        switch self {
+        case .speaker: return .speaker
+        case .speakerTap: return .speakerTap
+        case .microphone: return .microphone
+        case .microphoneFeed: return .microphoneFeed
+        }
+    }
+
+    /// Maps a backend-agnostic role back to its `WiredAudioDevice` case.
+    public static func from(role: WiredAudioDeviceRole) -> WiredAudioDevice {
+        switch role {
+        case .speaker: return .speaker
+        case .speakerTap: return .speakerTap
+        case .microphone: return .microphone
+        case .microphoneFeed: return .microphoneFeed
+        }
+    }
+
+    /// Core Audio UID for this device on the given backend (defaults to `.hal`).
+    public func uid(for backend: AudioDriverBackend = .hal) -> String {
+        backend.uid(for: role)
+    }
+
+    /// Matches a Core Audio UID against both HAL and DriverKit backends.
+    public static func match(uid: String) -> (device: WiredAudioDevice, backend: AudioDriverBackend)? {
+        guard let matched = AudioDriverBackend.match(uid: uid) else { return nil }
+        return (from(role: matched.role), matched.backend)
+    }
+
+    /// True when `uid` belongs to any WiredDisplay virtual audio backend.
+    public static func isWiredDisplayUID(_ uid: String) -> Bool {
+        AudioDriverBackend.isWiredDisplayDevice(uid: uid)
+    }
 }
 
 public struct AudioDeviceInfo: Sendable, Equatable {
@@ -62,18 +99,25 @@ public enum AudioDevices {
     }
 
     /// By UID, which also finds hidden devices (they are not in `all()`).
-    public static func find(_ device: WiredAudioDevice) throws -> AudioDeviceID {
+    /// Defaults to `.hal` so existing callers remain unchanged.
+    public static func find(_ device: WiredAudioDevice, backend: AudioDriverBackend = .hal) throws -> AudioDeviceID {
+        try find(uid: device.uid(for: backend))
+    }
+
+    /// Translates an explicit Core Audio device UID to its `AudioDeviceID`
+    /// (including hidden devices).
+    public static func find(uid uidString: String) throws -> AudioDeviceID {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
                                                  mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        var uid = device.rawValue as CFString
+        var uid = uidString as CFString
         var id = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         let status = withUnsafePointer(to: &uid) { uidPointer in
             AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
                                        UInt32(MemoryLayout<CFString>.size), uidPointer, &size, &id)
         }
-        guard status == noErr, id != kAudioObjectUnknown else { throw Error.notInstalled(device.rawValue) }
+        guard status == noErr, id != kAudioObjectUnknown else { throw Error.notInstalled(uidString) }
         return id
     }
 

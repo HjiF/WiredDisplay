@@ -127,3 +127,32 @@ final class DecodeBacklogTests: XCTestCase {
         XCTAssertEqual(backlog.queued, 0)
     }
 }
+
+/// CR-005: a stalled decoder must hold at most the frames since the newest keyframe.
+final class PendingDecodeQueueTests: XCTestCase {
+    func testKeyframesWhileStalledKeepOnlyTheNewest() {
+        var backlog = DecodeBacklog(limit: 30, skipAfter: 6, maxAge: 0.15)
+        var queue = PendingDecodeQueue<String>()
+        var token = 0
+        // The decoder never finishes anything; the Mac answers each request with a keyframe.
+        for second in 0..<120 {
+            let decision = backlog.admit(isKeyframe: true, now: Double(second))
+            queue.insert("keyframe \(second)", token: token)
+            if decision == .decodeSkippingQueued { queue.drop(below: token) }
+            token += 1
+        }
+        XCTAssertEqual(queue.count, 1)
+        XCTAssertEqual(queue.take(token - 1), "keyframe 119")
+        XCTAssertNil(queue.take(0))
+    }
+
+    func testTakeIsOnceAndRemoveAllEmpties() {
+        var queue = PendingDecodeQueue<Int>()
+        queue.insert(7, token: 3)
+        queue.insert(8, token: 4)
+        XCTAssertEqual(queue.take(3), 7)
+        XCTAssertNil(queue.take(3))
+        queue.removeAll()
+        XCTAssertEqual(queue.count, 0)
+    }
+}

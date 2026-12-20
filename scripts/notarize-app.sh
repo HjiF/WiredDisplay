@@ -14,13 +14,13 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/wd-notarize.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 ZIP="$STAGE/WiredDisplayHost.zip"
 
-echo "Zipping $APP…"
+echo "Zipping ${APP}..."
 ditto -c -k --keepParent "$APP" "$ZIP"
 
-echo "Submitting to Apple Notarization (profile: $PROFILE)…"
+echo "Submitting to Apple Notarization (profile: ${PROFILE})..."
 xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
 
-echo "Stapling notarization ticket to $APP…"
+echo "Stapling notarization ticket to ${APP}..."
 xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute -vv "$APP"

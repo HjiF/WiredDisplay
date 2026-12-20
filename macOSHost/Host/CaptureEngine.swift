@@ -55,7 +55,8 @@ final class CaptureEngine: @unchecked Sendable {
         configuration.scalesToFit = true
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let output = Output(displayID: displayID, onFrame: onFrame, onStop: onStop)
+        let frameBudgetMs = 1000.0 / Double(max(fps, 1))
+        let output = Output(displayID: displayID, frameBudgetMs: frameBudgetMs, onFrame: onFrame, onStop: onStop)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
         do {
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
@@ -132,6 +133,7 @@ final class CaptureEngine: @unchecked Sendable {
 
     private final class Output: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
         let displayID: CGDirectDisplayID
+        let frameBudgetMs: Double
         let onFrame: @Sendable (CVPixelBuffer, CMTime, Double, CMTime) -> Void
         let onStop: @Sendable (String) -> Void
         private var callbackTimes: [Double] = []
@@ -141,9 +143,11 @@ final class CaptureEngine: @unchecked Sendable {
         private var cachedExpectedBounds: CGRect = .zero
 
         init(displayID: CGDirectDisplayID,
+             frameBudgetMs: Double,
              onFrame: @escaping @Sendable (CVPixelBuffer, CMTime, Double, CMTime) -> Void,
              onStop: @escaping @Sendable (String) -> Void) {
             self.displayID = displayID
+            self.frameBudgetMs = frameBudgetMs
             self.onFrame = onFrame
             self.onStop = onStop
         }
@@ -209,9 +213,9 @@ final class CaptureEngine: @unchecked Sendable {
             callbackTimes.append((ended - started) * 1000)
             if ended - reportStart >= 5 {
                 let sorted = callbackTimes.sorted()
-                Log.info(String(format: "capture callback: p50 %.2f p95 %.2f max %.2f ms; %d/%d over 16.67 ms",
+                Log.info(String(format: "capture callback: p50 %.2f p95 %.2f max %.2f ms; %d/%d over %.2f ms",
                                 sorted[sorted.count / 2], sorted[min(sorted.count - 1, sorted.count * 95 / 100)],
-                                sorted.last ?? 0, sorted.filter { $0 > 16.67 }.count, sorted.count))
+                                sorted.last ?? 0, sorted.filter { $0 > frameBudgetMs }.count, sorted.count, frameBudgetMs))
                 callbackTimes.removeAll(keepingCapacity: true)
                 reportStart = ended
             }

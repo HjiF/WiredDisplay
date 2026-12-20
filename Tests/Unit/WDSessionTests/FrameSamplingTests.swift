@@ -3,6 +3,14 @@ import XCTest
 
 /// LOG-01 (audit 2026-11-28): one sample in about 300 frames on Apple silicon's 41.67 ns clock.
 final class FrameSamplingTests: XCTestCase {
+    func testDelayedAndReplayFramesNeverReplaceLivePicture() {
+        XCTAssertFalse(FrameSampling.mayReplace(current: 10, currentReplay: false, incoming: 9, incomingReplay: false))
+        XCTAssertFalse(FrameSampling.mayReplace(current: 10, currentReplay: false, incoming: 10, incomingReplay: true))
+        XCTAssertFalse(FrameSampling.mayReplace(current: 10, currentReplay: false, incoming: 11, incomingReplay: true))
+        XCTAssertTrue(FrameSampling.mayReplace(current: 10, currentReplay: true, incoming: 11, incomingReplay: false))
+        XCTAssertTrue(FrameSampling.mayReplace(current: 10, currentReplay: false, incoming: 11, incomingReplay: false))
+    }
+
     func testRateOnAppleSiliconClock() {
         // 24 MHz timebase: nanos = ticks * 125 / 3. 60 Hz frames are 400,000 ticks apart, plus jitter.
         var rng = SystemRandomNumberGenerator()

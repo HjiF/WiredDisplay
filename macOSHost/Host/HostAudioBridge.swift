@@ -59,13 +59,27 @@ final class HostAudioBridge: @unchecked Sendable {
     private static let speakerIdleGrace: TimeInterval = 3.0
 
     private let localMirrorPlacement = OSAllocatedUnfairLock<SpeakerPlacement>(initialState: .standard)
+    private let iPadStageDSP = OSAllocatedUnfairLock<IPadStageDSP>(initialState: IPadStageDSP())
+    private var sendToIPadOnly: @Sendable (AudioPacket) -> Void = { _ in }
+    /// Active virtual audio backend (defaults to legacy `.hal`; `.driverKit` is opt-in).
+    private let backendLock: OSAllocatedUnfairLock<AudioDriverBackend>
+
+    var backend: AudioDriverBackend { backendLock.withLock { $0 } }
+
+    /// True while either direction has an active IOProc running (used by M2 switch guard).
+    var isActiveCallOrRecording: Bool {
+        speakerRunningFlag.withLock { $0 } || micRunningFlag.withLock { $0 }
+    }
+    private let speakerRunningFlag = OSAllocatedUnfairLock(initialState: false)
 
     init(macSpeaker: @escaping @Sendable () -> AudioDeviceID? = { nil },
          localMirrorEnabled: Bool = false, localMirrorDelayMs: Double = 45, localMirrorGain: Float = 1.0,
          localMirrorPlacement: SpeakerPlacement = .standard,
          isWiFi: Bool = false,
+         backend: AudioDriverBackend = .hal,
          workQueue: DispatchQueue? = nil,
          send: @escaping @Sendable (AudioPacket) -> Void) {
+        self.backendLock = OSAllocatedUnfairLock(initialState: backend)
         self.microphoneBuffer = AudioJitterBuffer(
             channels: Int(SessionConstants.microphoneChannels),
             profile: isWiFi ? .wifi : .wired)
@@ -78,14 +92,19 @@ final class HostAudioBridge: @unchecked Sendable {
         let counters = counters
         let mirrorBuffer = localMirrorBuffer
         let placementLock = self.localMirrorPlacement
+        let stageDSP = self.iPadStageDSP
+        self.sendToIPadOnly = send
         self.send = { packet in
             if let mirror = mirrorBuffer.withLock({ $0 }) {
                 mirror.push(packet)
                 let placement = placementLock.withLock { $0 }
                 if placement != .standard {
+                    let shapedSamples = stageDSP.withLock {
+                        $0.process(packet.samples, channels: Int(packet.channels), placement: placement)
+                    }
                     let shaped = AudioPacket(
                         channels: packet.channels,
-                        samples: AcousticStageDSP.processIPadSamples(packet.samples, channels: Int(packet.channels), placement: placement)
+                        samples: shapedSamples
                     )
                     send(shaped)
                 } else {
@@ -139,16 +158,37 @@ final class HostAudioBridge: @unchecked Sendable {
         }
     }
 
+    /// Switches the bridge's target backend on `workQueue`, tearing down active
+    /// IOProcs cleanly and rebinding wanted directions to the new backend's devices.
+    func setBackend(_ newBackend: AudioDriverBackend) {
+        let apply: @Sendable () -> Void = { [self] in
+            let old = backendLock.withLock { $0 }
+            guard old != newBackend else { return }
+            Log.info("audio: bridge switching backend \(old.rawValue) -> \(newBackend.rawValue)")
+            unwatchSpeakerOutputActivity()
+            stopSpeakerProc()
+            stopMicrophoneProc()
+            backendLock.withLock { $0 = newBackend }
+            revalidate()
+        }
+        if let workQueue {
+            workQueue.async(execute: apply)
+        } else {
+            apply()
+        }
+    }
+
     /// Binds each wanted direction to the driver's current device again when
     /// the device it runs on is gone, has a new ID, or Core Audio restarted.
     /// Called on `workQueue`.
     func revalidate() {
+        let currentBackend = backend
         let restarted = serviceRestarted
         serviceRestarted = false
         var rebound = restarted
         if speakerWanted {
-            let current = try? AudioDevices.find(.speakerTap)
-            let outputID = try? AudioDevices.find(.speaker)
+            let current = try? AudioDevices.find(.speakerTap, backend: currentBackend)
+            let outputID = try? AudioDevices.find(.speaker, backend: currentBackend)
             if restarted || outputID != speakerOutputDevice {
                 unwatchSpeakerOutputActivity()
                 watchSpeakerOutputActivity()
@@ -168,7 +208,7 @@ final class HostAudioBridge: @unchecked Sendable {
             }
         }
         if microphoneWanted {
-            let current = try? AudioDevices.find(.microphoneFeed)
+            let current = try? AudioDevices.find(.microphoneFeed, backend: currentBackend)
             if microphoneProc == nil || current != microphoneDevice || restarted {
                 if microphoneProc != nil {
                     Log.info("audio: microphone device \(microphoneDevice) -> \(current.map { "\($0)" } ?? "missing")\(restarted ? " (Core Audio restarted)" : ""); binding again")
@@ -206,8 +246,9 @@ final class HostAudioBridge: @unchecked Sendable {
                 guard let self else { return }
                 self.healthCheckScheduled = false
                 var problems: [String] = []
-                if self.speakerWanted, (try? AudioDevices.find(.speakerTap)) != nil {
-                    let outputActive = (try? AudioDevices.find(.speaker)).map(AudioDevices.isRunningSomewhere) ?? true
+                let currentBackend = self.backend
+                if self.speakerWanted, (try? AudioDevices.find(.speakerTap, backend: currentBackend)) != nil {
+                    let outputActive = (try? AudioDevices.find(.speaker, backend: currentBackend)).map(AudioDevices.isRunningSomewhere) ?? true
                     if outputActive {
                         let after = self.speakerFifo?.ioCycles
                         let stalled = self.speakerProc == nil || after == nil
@@ -218,7 +259,7 @@ final class HostAudioBridge: @unchecked Sendable {
                         }
                     }
                 }
-                if self.microphoneWanted, (try? AudioDevices.find(.microphoneFeed)) != nil,
+                if self.microphoneWanted, (try? AudioDevices.find(.microphoneFeed, backend: currentBackend)) != nil,
                    self.microphoneProc == nil {
                     problems.append("microphone IO not running")
                 }
@@ -248,10 +289,11 @@ final class HostAudioBridge: @unchecked Sendable {
 
     func startSpeaker() throws {
         speakerWanted = true
+        let currentBackend = backend
         if workQueue != nil {
-            _ = try AudioDevices.find(.speakerTap) // fail fast if driver is not installed
+            _ = try AudioDevices.find(.speakerTap, backend: currentBackend) // fail fast if driver is not installed
             watchSpeakerOutputActivity()
-            let outputID = try? AudioDevices.find(.speaker)
+            let outputID = try? AudioDevices.find(.speaker, backend: currentBackend)
             if outputID.map(AudioDevices.isRunningSomewhere) ?? true {
                 speakerIdleStopWork?.cancel()
                 speakerIdleStopWork = nil
@@ -265,7 +307,7 @@ final class HostAudioBridge: @unchecked Sendable {
     }
 
     private func watchSpeakerOutputActivity() {
-        guard let workQueue, let outputID = try? AudioDevices.find(.speaker) else { return }
+        guard let workQueue, let outputID = try? AudioDevices.find(.speaker, backend: backend) else { return }
         if speakerOutputDevice == outputID && speakerRunningListener != nil { return }
         unwatchSpeakerOutputActivity()
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
@@ -297,7 +339,7 @@ final class HostAudioBridge: @unchecked Sendable {
             stopSpeakerProc()
             return
         }
-        guard let outputID = try? AudioDevices.find(.speaker) else {
+        guard let outputID = try? AudioDevices.find(.speaker, backend: backend) else {
             stopSpeakerProc()
             return
         }
@@ -316,7 +358,7 @@ final class HostAudioBridge: @unchecked Sendable {
                 guard let self else { return }
                 self.speakerIdleStopWork = nil
                 guard self.speakerWanted, self.speakerProc != nil else { return }
-                let stillPlaying = (try? AudioDevices.find(.speaker)).map(AudioDevices.isRunningSomewhere) ?? false
+                let stillPlaying = (try? AudioDevices.find(.speaker, backend: self.backend)).map(AudioDevices.isRunningSomewhere) ?? false
                 guard !stillPlaying else { return }
                 self.stopSpeakerProc()
                 Log.info("audio: speaker idle for \(Int(Self.speakerIdleGrace)) s; paused tap (releases coreaudiod sleep assertion)")
@@ -328,9 +370,10 @@ final class HostAudioBridge: @unchecked Sendable {
 
     private func startSpeakerProc() throws {
         guard speakerProc == nil else { return }
-        let device = try AudioDevices.find(.speakerTap)
+        let currentBackend = backend
+        let device = try AudioDevices.find(.speakerTap, backend: currentBackend)
         let frames = AudioDevices.setBufferFrameSize(device, frames: Self.ioBufferFrames)
-        Log.info("audio: speaker capture from device \(device), IO buffer \(frames) frames, microphone TCC " +
+        Log.info("audio: speaker capture from device \(device) (\(currentBackend.rawValue)), IO buffer \(frames) frames, microphone TCC " +
                  "\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue) (3 = authorized)")
         // The real-time IO thread only converts into a preallocated FIFO;
         // packets are built, encrypted and queued on a normal thread (audit
@@ -340,7 +383,12 @@ final class HostAudioBridge: @unchecked Sendable {
         var procID: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil, Self.makeSpeakerIOBlock(fifo: fifo))
         guard status == noErr, let procID else { throw AudioDevices.Error.coreAudio("create speaker IOProc", status) }
-        fifo.startSender(send)
+        let deliver = send
+        let muted = tapMutedForTest
+        fifo.startSender { packet in
+            if muted.withLock({ $0 }) != nil { return } // a stereo test owns the output
+            deliver(packet)
+        }
         let started = AudioDeviceStart(device, procID)
         guard started == noErr else {
             AudioDeviceDestroyIOProcID(device, procID)
@@ -350,10 +398,11 @@ final class HostAudioBridge: @unchecked Sendable {
         speakerDevice = device
         speakerProc = procID
         speakerFifo = fifo
-        Log.info("audio: speaker bridge started (iPad Speaker -> iPad, IOProc)")
+        speakerRunningFlag.withLock { $0 = true }
+        Log.info("audio: speaker bridge started (\(currentBackend.displayName(for: .speaker)) -> iPad, IOProc)")
         reconcileLocalMirror()
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
-            Log.info("audio: speaker IO check after 3 s: \(fifo.ioCycles) IO cycles, \(fifo.overflows) overflows")
+            Log.info("audio: speaker IO check after 3 s: \(fifo.ioCycles) IO cycles, \(fifo.overflows) overflows, \(fifo.contentions) lock contentions")
         }
     }
 
@@ -369,6 +418,7 @@ final class HostAudioBridge: @unchecked Sendable {
         AudioDeviceStop(speakerDevice, procID)
         AudioDeviceDestroyIOProcID(speakerDevice, procID)
         speakerProc = nil
+        speakerRunningFlag.withLock { $0 = false }
         speakerFifo?.stopSender()
         speakerFifo = nil
         Log.info("audio: speaker bridge stopped")
@@ -385,29 +435,72 @@ final class HostAudioBridge: @unchecked Sendable {
         reconcileLocalMirror()
     }
 
+    /// Updates the iPad speaker DSP profile once the connected iPad model is known.
+    func setIPadSpeakerProfile(_ profile: IPadSpeakerProfile) {
+        iPadStageDSP.withLock { current in
+            guard current.profile != profile else { return }
+            current = IPadStageDSP(profile: profile)
+        }
+        Log.info("audio: iPad speaker DSP profile -> \(profile.rawValue)")
+    }
+
     private let stereoTestQueue = DispatchQueue(label: "wireddisplay.host.audio.stereotest", qos: .userInteractive)
     private let stereoTestGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    /// The test generation that started an idle tap. While set, the tap's own packets
+    /// (silence) are dropped, so they do not interleave with the test tone in the iPad
+    /// stream and the Mac mirror (that interleaving garbled the test).
+    private let tapMutedForTest = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
 
-    /// Plays a gentle 1.5 s Left -> Center -> Right stereo chime through the active
-    /// speaker pipeline (both iPad + Mac mirror, shaped by current Acoustic placement & Sync delay).
+    /// Plays a friendly warm marimba/bell test sequence one speaker unit at a time:
+    /// 1. Mac Speaker solo (when Both Speakers is active)
+    /// 2. iPad Left -> iPad Right solo
+    /// 3. Combined Mac + iPad warm chord (verifies Sync delay & Acoustic placement together)
     func playStereoTest() {
         let gen = stereoTestGeneration.withLock { g -> UInt64 in g &+= 1; return g }
-        // Ensure the local Mac mirror is awake if Both Speakers is enabled even when no Mac app is playing.
-        if localMirrorEnabled && !isSpeakerRunning && speakerWanted {
-            try? startSpeaker()
+        let seq = AcousticStageDSP.generatePerUnitTestSequence(sampleRate: Int(SessionConstants.audioSampleRate), chunkFrames: 480)
+        // CR-022: with Both Speakers on and no Mac audio playing, the tap is idle and
+        // startSpeaker() would leave it so, so the Mac half of the test was silent. Start
+        // the tap for the test only; the mirror still stays off while the iPad microphone
+        // is on (reconcileLocalMirror), and the usual idle check stops the tap afterwards.
+        if tapMutedForTest.withLock({ $0 }) != nil {
+            tapMutedForTest.withLock { $0 = gen } // an earlier test's tap is still up: keep it quiet
+        } else if localMirrorEnabled && !isSpeakerRunning && speakerWanted {
+            do {
+                tapMutedForTest.withLock { $0 = gen }
+                try startSpeakerProc()
+                reconcileLocalMirror()
+                let seconds = Double(seq.macOnly.count + seq.iPadOnly.count + seq.combined.count) * 0.010 + 1
+                workQueue?.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.syncSpeakerTapToPlayback() }
+            } catch {
+                tapMutedForTest.withLock { $0 = nil }
+                Log.warn("audio: stereo test could not start the speaker tap: \(error)")
+            }
         }
-        let chunks = AcousticStageDSP.generateStereoTestChunks(sampleRate: Int(SessionConstants.audioSampleRate), chunkFrames: 480)
-        let sendPacket = self.send
+        let sendCombined = self.send
+        let sendIPadOnly = self.sendToIPadOnly
+        let mirrorBuffer = self.localMirrorBuffer
         let genLock = self.stereoTestGeneration
+        let muted = self.tapMutedForTest
         stereoTestQueue.async {
-            for (index, samples) in chunks.enumerated() {
-                if genLock.withLock({ $0 != gen }) { return }
-                let packet = AudioPacket(channels: SessionConstants.speakerChannels, samples: samples)
-                sendPacket(packet)
-                if index < chunks.count - 1 {
+            defer { muted.withLock { if $0 == gen { $0 = nil } } } // real Mac audio flows again
+            func stream(_ chunks: [[Int16]], via deliver: (AudioPacket) -> Void) -> Bool {
+                for samples in chunks {
+                    if genLock.withLock({ $0 != gen }) { return false }
+                    let packet = AudioPacket(channels: SessionConstants.speakerChannels, samples: samples)
+                    deliver(packet)
                     Thread.sleep(forTimeInterval: 0.010)
                 }
+                return true
             }
+
+            // 1. Mac Speaker solo (if Both Speakers mirror is active)
+            if let mirror = mirrorBuffer.withLock({ $0 }) {
+                guard stream(seq.macOnly, via: { mirror.push($0) }) else { return }
+            }
+            // 2. iPad Left -> iPad Right solo (without mirroring to Mac)
+            guard stream(seq.iPadOnly, via: sendIPadOnly) else { return }
+            // 3. Combined Mac + iPad warm chord (through full Sync delay & Acoustic placement)
+            _ = stream(seq.combined, via: sendCombined)
         }
     }
 
@@ -519,7 +612,8 @@ final class HostAudioBridge: @unchecked Sendable {
     /// change routes or trigger audio configuration changes.
     private func startMicrophoneProc() throws {
         guard microphoneProc == nil else { return }
-        let device = try AudioDevices.find(.microphoneFeed)
+        let currentBackend = backend
+        let device = try AudioDevices.find(.microphoneFeed, backend: currentBackend)
         let frames = AudioDevices.setBufferFrameSize(device, frames: Self.ioBufferFrames)
         microphoneBuffer.reset()
         let scratch = MicRenderScratch(capacityFrames: 4096)
@@ -541,7 +635,7 @@ final class HostAudioBridge: @unchecked Sendable {
         microphoneScratch = scratch
         micRunningFlag.withLock { $0 = true }
         reconcileLocalMirror()
-        Log.info("audio: microphone bridge started (iPad -> iPad Microphone, IOProc on device \(device), buffer \(frames) frames)")
+        Log.info("audio: microphone bridge started (iPad -> \(currentBackend.displayName(for: .microphone)), IOProc on device \(device), buffer \(frames) frames)")
     }
 
     func stopMicrophone() {
@@ -715,7 +809,12 @@ final class SpeakerFifo: @unchecked Sendable {
     private let wake = DispatchSemaphore(value: 0)
     private var signaled = false
     private var running = false
-    private var cycles = 0, dropped = 0
+    /// Bumped by every start and stop; a sender thread from an earlier start stops sending (CR-021).
+    private var senderGeneration: UInt64 = 0
+    private var cycles = 0, dropped = 0, contended = 0
+    /// IO thread only: cycles that found the lock busy, added to the shared
+    /// counters the next time the IO thread holds the lock (CR-023, no atomics on macOS 14).
+    private var missedWhileBusy = 0
 
     init(channels: Int) {
         self.channels = channels
@@ -731,11 +830,18 @@ final class SpeakerFifo: @unchecked Sendable {
 
     var ioCycles: Int { os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }; return cycles }
     var overflows: Int { os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }; return dropped }
+    /// IO cycles dropped because the sender held the lock.
+    var contentions: Int { os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }; return contended }
 
     /// IO thread.
     func write(_ list: UnsafeMutableAudioBufferListPointer) {
-        guard os_unfair_lock_trylock(lock) else { return }
-        cycles += 1
+        guard os_unfair_lock_trylock(lock) else {
+            missedWhileBusy += 1
+            return
+        }
+        cycles += 1 + missedWhileBusy
+        contended += missedWhileBusy
+        missedWhileBusy = 0
         let first = list[0]
         let interleaved = list.count == 1
         let sourceChannels = interleaved ? max(Int(first.mNumberChannels), 1) : 1
@@ -768,8 +874,13 @@ final class SpeakerFifo: @unchecked Sendable {
 
     /// Everything buffered so far, oldest first (sender thread). Copies out
     /// under the lock into `drainScratch` and allocates the `[Int16]` outside.
-    private func drain() -> [Int16] {
+    private func drain(generation: UInt64) -> [Int16] {
         os_unfair_lock_lock(lock)
+        // Stopped (or restarted) meanwhile: nothing more goes out from this sender (CR-021).
+        guard running, generation == senderGeneration else {
+            os_unfair_lock_unlock(lock)
+            return []
+        }
         let frames = min(count, SessionConstants.maxAudioFramesPerPacket)
         guard frames > 0 else {
             signaled = false
@@ -790,14 +901,18 @@ final class SpeakerFifo: @unchecked Sendable {
     }
 
     func startSender(_ send: @escaping @Sendable (AudioPacket) -> Void) {
-        os_unfair_lock_lock(lock); running = true; os_unfair_lock_unlock(lock)
+        os_unfair_lock_lock(lock)
+        running = true
+        senderGeneration &+= 1
+        let generation = senderGeneration
+        os_unfair_lock_unlock(lock)
         let channels = UInt8(channels)
         let thread = Thread { [self] in
             while true {
                 wake.wait()
-                os_unfair_lock_lock(lock); let keepGoing = running; os_unfair_lock_unlock(lock)
+                os_unfair_lock_lock(lock); let keepGoing = running && generation == senderGeneration; os_unfair_lock_unlock(lock)
                 guard keepGoing else { return }
-                while case let samples = drain(), !samples.isEmpty {
+                while case let samples = drain(generation: generation), !samples.isEmpty {
                     send(AudioPacket(channels: channels, samples: samples))
                 }
             }
@@ -807,9 +922,15 @@ final class SpeakerFifo: @unchecked Sendable {
         thread.start()
     }
 
+    /// Stops sending and discards what was buffered, so no audio from before
+    /// the stop reaches the iPad (CR-021).
     func stopSender() {
         os_unfair_lock_lock(lock)
         running = false
+        senderGeneration &+= 1
+        readFrame = 0
+        writeFrame = 0
+        count = 0
         signaled = true
         os_unfair_lock_unlock(lock)
         wake.signal()

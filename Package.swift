@@ -21,10 +21,9 @@ let package = Package(
         .target(name: "WDVideo", path: "Shared/Video"),
         .target(name: "WDUsbmux", path: "Shared/Usbmux"),
         .target(name: "WDGeometry", path: "Shared/Geometry"),
-        .target(name: "CAoaUSB", path: "Shared/CAoaUSB", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
-        .target(name: "WDTransport", dependencies: ["WDProtocol", "WDSession", "CAoaUSB"], path: "Shared/Transport"),
+        .target(name: "WDTransport", dependencies: ["WDProtocol", "WDSession"], path: "Shared/Transport"),
         // macOS CoreAudio helpers for the host and the audio probe.
-        .target(name: "WDMacAudio", dependencies: ["WDSession"], path: "Shared/MacAudio"),
+        .target(name: "WDMacAudio", dependencies: ["WDSession", "WDHostCore"], path: "Shared/MacAudio"),
         // The host's pure decisions (power gating, display sizes, capture size), unit-tested.
         .target(name: "WDHostCore", dependencies: ["WDSession"], path: "Shared/HostCore"),
 
@@ -65,6 +64,9 @@ let package = Package(
         .testTarget(name: "WDTransportTests", dependencies: ["WDTransport", "WDProtocol", "WDSession"], path: "Tests/Unit/WDTransportTests"),
         .testTarget(name: "WDGeometryTests", dependencies: ["WDGeometry"], path: "Tests/Unit/WDGeometryTests"),
         .testTarget(name: "WDHostCoreTests", dependencies: ["WDHostCore", "WDSession"], path: "Tests/Unit/WDHostCoreTests"),
+        .target(name: "WDLoopbackRingBridge", path: "Tests/Unit/WDLoopbackRingBridge"),
+        .testTarget(name: "WDLoopbackRingTests", dependencies: ["WDLoopbackRingBridge"], path: "Tests/Unit/WDLoopbackRingTests"),
     ],
-    swiftLanguageModes: [.v6]
+    swiftLanguageModes: [.v6],
+    cxxLanguageStandard: .cxx20
 )

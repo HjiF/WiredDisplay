@@ -33,7 +33,7 @@ final class VirtualDisplayController {
     }
 
     private func makeConfig(for hello: Hello, refreshHz: Double, wideColor: Bool, space: Space,
-                            serialNumber: UInt32) -> (config: WDVirtualDisplayConfig, width: UInt32, height: UInt32, hiDPI: Bool, sizes: [Space: CGSize], ordered: [Space]) {
+                            serialNumber: UInt32, refreshDeadline: Double = 0) -> (config: WDVirtualDisplayConfig, width: UInt32, height: UInt32, hiDPI: Bool, sizes: [Space: CGSize], ordered: [Space]) {
         let width = UInt32(min(hello.pixelWidth, 8192)) & ~1
         let height = UInt32(min(hello.pixelHeight, 8192)) & ~1
         let hiDPI = hello.scale >= 2
@@ -46,8 +46,14 @@ final class VirtualDisplayController {
         )
         config.hiDPI = hiDPI
         config.refreshRate = refreshHz
+        config.refreshDeadline = refreshDeadline
         config.wideColor = wideColor // only with --color p3 (BUG-033)
         config.serialNumber = serialNumber
+        // Ensure square headroom covers up to 4096 px so a display created in a small
+        // multi-window can grow to fullscreen or extreme narrow strips via applyConfig:
+        // without falling back to 1x or destroying the display.
+        let panelHint = ViewportPolicy.descriptorMaxPixelsHint(panelWidth: width, panelHeight: height)
+        config.maxPixelsHint = hiDPI ? max(panelHint, 4096) : panelHint
         let sizes = Self.modeSizes(panelWidth: width, panelHeight: height, hiDPI: hiDPI)
         let ordered = [space] + Space.allCases.filter { $0 != space }
         config.modeSizes = ordered.compactMap { sizes[$0] }.map { NSValue(size: $0) }
@@ -58,7 +64,7 @@ final class VirtualDisplayController {
     /// rounded down to even values (required for @2x modes). `space` picks the
     /// default mode; the others stay selectable in System Settings.
     func create(for hello: Hello, refreshHz: Double, wideColor: Bool, space: Space = .native,
-                serialNumber: UInt32 = 1) throws -> StreamConfig {
+                serialNumber: UInt32 = 1, refreshDeadline: Double = 0) throws -> StreamConfig {
         if let error = WDVirtualDisplayCheckAvailability() { throw Error.unavailable(error.localizedDescription) }
 
         // Retry with serial offsets if macOS poisoned the previous display identity
@@ -68,7 +74,7 @@ final class VirtualDisplayController {
         for offset in serialOffsets {
             let candidateSerial = serialNumber &+ offset
             let built = makeConfig(for: hello, refreshHz: refreshHz, wideColor: wideColor, space: space,
-                                   serialNumber: candidateSerial)
+                                   serialNumber: candidateSerial, refreshDeadline: refreshDeadline)
             let created: WDVirtualDisplayHandle
             do {
                 created = try WDVirtualDisplayHandle.create(with: built.config)
@@ -84,10 +90,14 @@ final class VirtualDisplayController {
                 }
                 let points = built.sizes[space] ?? CGSize(width: Double(built.width / 2), height: Double(built.height / 2))
                 let bounds = CGDisplayBounds(created.displayID)
+                let deadlineText = refreshDeadline > 0
+                    ? String(format: ", refreshDeadline %.1f ms (%@)", refreshDeadline * 1000,
+                             created.appliedRefreshDeadline ? "applied" : "NOT available")
+                    : ""
                 Log.info("virtual display \(created.displayID) online: \(built.width)x\(built.height) px panel, default mode \(space) " +
                          "\(Int(points.width))x\(Int(points.height)) pt, modes \(built.ordered.compactMap { built.sizes[$0] }.map { "\(Int($0.width))x\(Int($0.height))" }), " +
                          "bounds now \(bounds), hiDPI \(built.hiDPI), " +
-                         "Display P3 \(wideColor ? (created.appliedWideColor ? "applied" : "NOT available") : "off (sRGB)")")
+                         "Display P3 \(wideColor ? (created.appliedWideColor ? "applied" : "NOT available") : "off (sRGB)")\(deadlineText)")
                 if Int(bounds.width.rounded()) != Int(points.width) {
                     Log.info("display bounds \(bounds.size) differ from the default \(points) pt mode (a remembered choice?)")
                 }
@@ -107,10 +117,10 @@ final class VirtualDisplayController {
     /// Updates modes in place (preserving window placement across rotation).
     /// Returns nil if the handle is absent or macOS rejects the mode change.
     func resizeInPlace(for hello: Hello, refreshHz: Double, wideColor: Bool, space: Space = .native,
-                       serialNumber: UInt32 = 1) -> StreamConfig? {
+                       serialNumber: UInt32 = 1, refreshDeadline: Double = 0) -> StreamConfig? {
         guard let handle else { return nil }
         let built = makeConfig(for: hello, refreshHz: refreshHz, wideColor: wideColor, space: space,
-                               serialNumber: activeSerialNumber)
+                               serialNumber: activeSerialNumber, refreshDeadline: refreshDeadline)
         do {
             try handle.apply(built.config)
         } catch {

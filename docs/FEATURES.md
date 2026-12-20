@@ -75,8 +75,9 @@ The full list, for people who want the details. The [README](../README.md) has t
   each approval, and your Mac password keeps working: cancel an admin or Finder
   request on the iPad, and the Mac falls back to the password prompt immediately.
 - **2-way Shared Clipboard & File Transfer.** Copy and paste between the Mac
-  and the iPad, and send files over the encrypted session. Entries that password
-  managers mark as concealed are skipped.
+  and the iPad, and send files over the encrypted session. Both directions follow
+  the Shared Clipboard switch on the Mac, and entries that password managers
+  mark as concealed are skipped on both devices.
 - **Apple Pencil.** Direct click and drag, palm rejection, pressure, and
   double-tap or squeeze actions.
 - **Sidecar-style touch.**

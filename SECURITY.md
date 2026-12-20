@@ -9,8 +9,8 @@ WiredDisplay is designed to run **100% locally** with **zero telemetry** and no 
 - **Biometrics (Opt-In Touch ID / Face ID):**
   - Approvals are signed inside the iPad's **Secure Enclave** (`BiometricAuthKey`).
   - The host PAM/Authorization bridge serves `root` only, verifies key files with hardened `openat`/`O_NOFOLLOW`/`fstat` checks, and always falls back cleanly to your Mac password if canceled or disconnected.
-- **Clipboard Privacy:** Two-way Shared Clipboard automatically skips concealed/transient items from password managers.
-- **Update Checks:** The host performs a read-only check against GitHub's public `releases/latest` API only; no device identifiers are sent.
+- **Clipboard Privacy:** Shared Clipboard skips concealed and transient items, such as those from password managers, on both devices. The iPad sends copied text only while Shared Clipboard is on at the Mac.
+- **Updates:** The host checks GitHub's public `releases/latest` API; no device identifiers are sent. An update is downloaded and installed only when you choose to. The download must come from this repository's GitHub release assets and stay within a size limit. Before the app is replaced, the new copy must pass a strict code-signature check, carry the same Developer ID team as the running app, pass Gatekeeper (`spctl`), and be newer than the installed version. If `/Applications` is not writable by your account, macOS asks for an administrator password, and the checks run again as root before the copy.
 
 ## Supported Versions
 

@@ -49,11 +49,15 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
 
     private func applySmoothGradients() {
         displayLayer.opacity = smoothGradients ? 0.999 : 1
+        metalRenderer?.setSmoothGradients(smoothGradients)
     }
 
     /// Host display size in points (from StreamConfig); nil until streaming.
     var streamSize: CGSize? {
-        didSet { if streamSize == nil { resetTouches() } }
+        didSet {
+            if streamSize == nil { resetTouches() }
+            layoutCursor()
+        }
     }
     var onInput: ((InputEvent) -> Void)?
     /// A Mac action from the soft keyboard's bar: lock, volume, mute (P1-218).
@@ -130,17 +134,38 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
 
     /// Portrait vs landscape of the view, reported when it flips (D-039).
     var onShapeChange: ((Bool) -> Void)?
+    /// Full viewport geometry (pixel size, scale, fullscreen flag) for Layer 1 Adaptive Viewport.
+    var onViewportChange: ((CGSize, CGFloat, Bool) -> Void)?
     private var lastPortrait: Bool?
+    private var lastReportedViewport: (width: Int, height: Int, fullscreen: Bool)?
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        metalRenderer?.layout(bounds: bounds, scale: window?.screen.nativeScale ?? 2)
+        let nativeScale = window?.screen.nativeScale ?? 2
+        metalRenderer?.layout(bounds: bounds, scale: nativeScale)
         layoutCursor()
         guard bounds.width > 0, bounds.height > 0 else { return }
         let portrait = bounds.height > bounds.width
         if portrait != lastPortrait {
             lastPortrait = portrait
             onShapeChange?(portrait)
+        }
+        // Use logical screen.scale (2.0 on Retina iPads, even under Display Zoom: More Space
+        // where nativeScale is fractional ~1.72) so Default space stays 1590x1192 pt (3180x2384 px)
+        // instead of shrinking to 1366x1024 pt (2732x2048 px).
+        let logicalScale = window?.screen.scale ?? 2
+        let pxW = Int((bounds.width * logicalScale).rounded()) & ~1
+        let pxH = Int((bounds.height * logicalScale).rounded()) & ~1
+        let fullscreen = isFullscreenWindow
+        let changed: Bool
+        if let last = lastReportedViewport {
+            changed = abs(pxW - last.width) >= 8 || abs(pxH - last.height) >= 8 || fullscreen != last.fullscreen
+        } else {
+            changed = true
+        }
+        if changed, pxW >= 2, pxH >= 2 {
+            lastReportedViewport = (pxW, pxH, fullscreen)
+            onViewportChange?(CGSize(width: pxW, height: pxH), logicalScale, fullscreen)
         }
     }
 
@@ -181,11 +206,8 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
     var pencilAction: PencilAction = UserDefaults.standard.string(forKey: VideoView.pencilActionKey)
         .flatMap(PencilAction.init(rawValue:)) ?? .rightClick
     static let remapControlShortcutsKey = "remapControlShortcuts"
-    var remapControlShortcuts: Bool = UserDefaults.standard.object(forKey: VideoView.remapControlShortcutsKey) as? Bool ?? true {
-        didSet {
-            if !remapControlShortcuts { shortcuts.reset() }
-        }
-    }
+    /// Read when a chord starts; a change while keys are held applies to the next chord (CR-034).
+    var remapControlShortcuts: Bool = UserDefaults.standard.object(forKey: VideoView.remapControlShortcutsKey) as? Bool ?? true
 
     /// Apple Pencil touch in progress (direct click/drag/draw, no hold delay).
     private var pencilTouch: UITouch?
@@ -414,7 +436,7 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
 
     /// Control stands in for Command for the shortcuts iPadOS keeps
     /// (Command-Tab, Command-Space, Command-Shift-3/4/5; D-030).
-    private var shortcuts = ShortcutRemapper()
+    private var shortcuts = ChordKeyRouter()
     /// Mirrors the iPad keyboard's Caps Lock light onto the Mac (P1-157).
     private var capsLock = CapsLockSync()
 
@@ -431,7 +453,7 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
             heldKeys.insert(usage)
             // Caps Lock travels as a state ("now on/off"), not a press.
             guard usage != KeyMap.capsLockUsage else { emit(capsLock.key(usage: usage, down: true)); continue }
-            emit(remapControlShortcuts ? shortcuts.key(usage: usage, down: true) : [.key(usage: usage, down: true)])
+            emit(shortcuts.key(usage: usage, down: true, remapEnabled: remapControlShortcuts))
         }
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
@@ -453,7 +475,7 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
             }
             let usage = UInt16(clamping: key.keyCode.rawValue)
             if usage == KeyMap.capsLockUsage { continue } // only the press toggles
-            emit(remapControlShortcuts ? shortcuts.key(usage: usage, down: false) : [.key(usage: usage, down: false)])
+            emit(shortcuts.key(usage: usage, down: false, remapEnabled: remapControlShortcuts))
         }
         guard !unhandled.isEmpty else { return }
         if cancelled { super.pressesCancelled(unhandled, with: event) } else { super.pressesEnded(unhandled, with: event) }
@@ -473,6 +495,43 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
         guard let mapper, let mapped = mapper.displayPoint(forViewPoint: point) else { return nil }
         let size = mapper.displayBounds.size
         return CGPoint(x: min(max(mapped.x / size.width, 0), 1), y: min(max(mapped.y / size.height, 0), 1))
+    }
+
+    /// Clamped normalized mapping for mouse/trackpad hover only, so pushing the iPad
+    /// pointer into a letterbox bar or bezel corner reliably reaches exact 0.0 / 1.0
+    /// on the Mac display (enabling macOS Hot Corners). Touch and Pencil keep strict
+    /// `normalized(_:)` so letterbox taps are still ignored.
+    private func normalizedClampedForPointer(_ point: CGPoint) -> CGPoint? {
+        guard let mapper, point.x.isFinite, point.y.isFinite else { return nil }
+        let rect = mapper.contentRect
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let edgeSnap: CGFloat = 2
+        let cornerSnap: CGFloat = 6
+        let clampedX = min(max(point.x, rect.minX), rect.maxX)
+        let clampedY = min(max(point.y, rect.minY), rect.maxY)
+        let nearLeft = clampedX - rect.minX <= cornerSnap
+        let nearRight = rect.maxX - clampedX <= cornerSnap
+        let nearTop = clampedY - rect.minY <= cornerSnap
+        let nearBottom = rect.maxY - clampedY <= cornerSnap
+        let inCorner = (nearLeft || nearRight) && (nearTop || nearBottom)
+        let snapTolerance = inCorner ? cornerSnap : edgeSnap
+        let nx: CGFloat
+        if clampedX - rect.minX <= snapTolerance {
+            nx = 0
+        } else if rect.maxX - clampedX <= snapTolerance {
+            nx = 1
+        } else {
+            nx = (clampedX - rect.minX) / rect.width
+        }
+        let ny: CGFloat
+        if clampedY - rect.minY <= snapTolerance {
+            ny = 0
+        } else if rect.maxY - clampedY <= snapTolerance {
+            ny = 1
+        } else {
+            ny = (clampedY - rect.minY) / rect.height
+        }
+        return CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
     }
 
     /// Host points per view point, for scrolling.
@@ -692,11 +751,23 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
         }
     }
 
+    /// True when the iPad app occupies the full screen (not a resized multi-window / Split View window).
+    private var isFullscreenWindow: Bool {
+        guard let window else { return true }
+        let screen = window.screen.bounds.size
+        return abs(window.bounds.width - screen.width) <= 2 && abs(window.bounds.height - screen.height) <= 2
+    }
+
     @objc private func hovered(_ recognizer: UIHoverGestureRecognizer) {
-        // Trackpad pointer / Pencil hover: move the Mac cursor, no button.
+        // Trackpad/mouse pointer (zOffset == 0) vs Pencil hover (zOffset > 0):
+        // move the Mac cursor, no button. In fullscreen, mouse/trackpad clamps to
+        // edges/corners so optional Mac Hot Corners work reliably; in multi-window
+        // mode, keep strict mapping so iPadOS corner resize handles never snap.
         guard streamSize != nil, interpreter.state == .idle, pointerPresses.isEmpty, pencilTouch == nil,
-              recognizer.state == .began || recognizer.state == .changed,
-              let point = normalized(recognizer.location(in: self)) else { return }
+              recognizer.state == .began || recognizer.state == .changed else { return }
+        let location = recognizer.location(in: self)
+        let useCornerClamp = recognizer.zOffset == 0 && isFullscreenWindow
+        guard let point = useCornerClamp ? normalizedClampedForPointer(location) : normalized(location) else { return }
         // Local echo happens in emit().
         emit([.pointer(phase: .move, button: .none, x: Float(point.x), y: Float(point.y))])
     }
@@ -725,13 +796,9 @@ final class VideoView: UIView, UIPointerInteractionDelegate, UIGestureRecognizer
         endPointerPresses(Set(pointerPresses.keys))
         if !heldKeys.isEmpty {
             // Release regular keys before modifiers so macOS does not see stray unmodified keys.
-            heldKeys.remove(KeyMap.capsLockUsage) // a state, not a held key
-            let ordered = heldKeys.sorted {
-                (KeyMap.modifier(forUsage: $0) != nil ? 1 : 0) < (KeyMap.modifier(forUsage: $1) != nil ? 1 : 0)
-            }
-            emit(ordered.flatMap { shortcuts.key(usage: $0, down: false) })
+            // Caps Lock is a state, not a held key, so it never enters the router.
+            emit(shortcuts.releaseAll { KeyMap.modifier(forUsage: $0) != nil })
             heldKeys.removeAll()
-            shortcuts.reset()
         }
         emit(capsLock.reset()) // off on both sides; a new host session starts off
         cancelLongPress()
@@ -1002,7 +1069,7 @@ private final class MacKeyStrip: UIInputView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        background.frame = CGRect(x: Self.inset, y: 0, width: bounds.width - Self.inset * 2, height: Self.barHeight)
+        background.frame = CGRect(x: Self.inset, y: 0, width: max(0, bounds.width - Self.inset * 2), height: Self.barHeight)
     }
 
     /// Light: the keyboard's Liquid Glass. Dark: a tuned blur, because glass darkens itself over a

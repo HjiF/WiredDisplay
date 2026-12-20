@@ -165,6 +165,8 @@ final class SendSchedulerTests: XCTestCase {
         try parser.append(try framer.frame(.video, payload: [2], keyframe: true, timestampNanos: 5))
         try parser.append(try framer.frame(.input, payload: [3]))
         let frames = try (0..<3).compactMap { _ in try parser.next() }
+        XCTAssertEqual(frames.count, 3)
+        guard frames.count == 3 else { return } // never index a short result (CR-052)
         XCTAssertEqual(frames.map(\.header.sequence), [0, 0, 1])
         XCTAssertEqual(frames.map(\.header.sessionID), [42, 42, 42])
         XCTAssertTrue(frames[1].header.flags.contains(.keyframe))
@@ -291,7 +293,7 @@ final class TouchInterpreterTests: XCTestCase {
         XCTAssertEqual(pinch.update(scale: 1.8).count, 4, "second step at 1.69")
         let back = pinch.update(scale: 0.7)
         XCTAssertEqual(back.count, 12, "three Command-minus steps: 1.69 -> 1.3 -> 1 -> 0.77")
-        XCTAssertEqual(back[1], .key(usage: 0x2D, down: true))
+        XCTAssertEqual(back.dropFirst().first, .key(usage: 0x2D, down: true)) // no trap on a short result (CR-052)
         XCTAssertEqual(pinch.update(scale: .nan), [])
     }
 

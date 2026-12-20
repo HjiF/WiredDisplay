@@ -40,9 +40,13 @@ public struct ShortcutRemapper: Sendable {
     public mutating func key(usage: UInt16, down: Bool) -> [InputEvent] {
         if down { return press(usage) }
         held.remove(usage)
+        // CR-011: the Mac sees one left Command, held while Control stands in for
+        // it or the physical key is down; only changes in that state are sent.
+        if controlAsCommand, usage == Self.command { return [] } // Control still holds it
         if controlAsCommand, Self.controls.contains(usage) {
             guard held.isDisjoint(with: Self.controls) else { return [] } // the other Control is still down
             controlAsCommand = false
+            if held.contains(Self.command) { return [] } // the physical left Command is still down
             return [.key(usage: Self.command, down: false)]
         }
         return [.key(usage: usage, down: false)]
@@ -56,7 +60,7 @@ public struct ShortcutRemapper: Sendable {
 
     private mutating func press(_ usage: UInt16) -> [InputEvent] {
         held.insert(usage)
-        if controlAsCommand, Self.controls.contains(usage) { return [] }
+        if controlAsCommand, Self.controls.contains(usage) || usage == Self.command { return [] } // already down (CR-011)
         guard !controlAsCommand, KeyMap.modifier(forUsage: usage) == nil, let rule = Self.remapped[usage],
               !held.isDisjoint(with: Self.controls), held.isDisjoint(with: Self.commands)
         else { return [.key(usage: usage, down: true)] }
@@ -67,5 +71,48 @@ public struct ShortcutRemapper: Sendable {
         controlAsCommand = true
         let releaseControl = held.intersection(Self.controls).sorted().map { InputEvent.key(usage: $0, down: false) }
         return releaseControl + [.key(usage: Self.command, down: true), .key(usage: usage, down: true)]
+    }
+}
+
+/// Routes keyboard events through `ShortcutRemapper` or straight through, and
+/// keeps that choice for a whole chord: the mode is read when the first key
+/// goes down and kept until every key is up. Turning the remap setting off
+/// while Control-Tab is held therefore still releases the Command the Mac
+/// received, instead of leaving it held there (audit CR-034).
+public struct ChordKeyRouter: Sendable {
+    private var remapper = ShortcutRemapper()
+    private var held = Set<UInt16>()
+    private var remapThisChord = true
+
+    public init() {}
+
+    /// Keys this router considers down (for tests and diagnostics).
+    public var heldKeys: Set<UInt16> { held }
+
+    public mutating func key(usage: UInt16, down: Bool, remapEnabled: Bool) -> [InputEvent] {
+        if down {
+            if held.isEmpty { remapThisChord = remapEnabled }
+            held.insert(usage)
+        } else {
+            guard held.remove(usage) != nil else { return [] } // never pressed through this router
+        }
+        return remapThisChord ? remapper.key(usage: usage, down: down) : [.key(usage: usage, down: down)]
+    }
+
+    /// Releases every held key (modifiers last) and starts clean.
+    public mutating func releaseAll(isModifier: (UInt16) -> Bool) -> [InputEvent] {
+        let ordered = held.sorted { (isModifier($0) ? 1 : 0, $0) < (isModifier($1) ? 1 : 0, $1) }
+        var events: [InputEvent] = []
+        for usage in ordered {
+            events += key(usage: usage, down: false, remapEnabled: remapThisChord)
+        }
+        reset()
+        return events
+    }
+
+    public mutating func reset() {
+        remapper.reset()
+        held.removeAll()
+        remapThisChord = true
     }
 }

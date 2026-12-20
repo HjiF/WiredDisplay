@@ -1,0 +1,18 @@
+// SpeakerVolumeControl.iig — Lock-free volume control for "iPad Speaker (DriverKit)".
+
+#ifndef SpeakerVolumeControl_h
+#define SpeakerVolumeControl_h
+
+#include <Availability.h>
+#include <AudioDriverKit/IOUserAudioLevelControl.iig>
+
+class LOCALONLY SpeakerVolumeControl : public IOUserAudioLevelControl
+{
+public:
+    virtual void free() override;
+    void BindState(void* state_ptr) LOCALONLY;
+    virtual kern_return_t HandleChangeDecibelValue(float in_decibel_value) LOCALONLY override;
+    virtual kern_return_t HandleChangeScalarValue(float in_scalar_value) LOCALONLY override;
+};
+
+#endif /* SpeakerVolumeControl_h */

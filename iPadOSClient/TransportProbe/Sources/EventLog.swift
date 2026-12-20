@@ -40,10 +40,14 @@ final class EventLog: @unchecked Sendable {
         let launch = DateFormatter()
         launch.locale = Locale(identifier: "en_US_POSIX")
         launch.dateFormat = "yyyyMMdd-HHmmss"
-        fileName = "probe-events-\(launch.string(from: Date())).log"
-        if let url = Self.documentsURL?.appendingPathComponent(fileName),
-           FileManager.default.createFile(atPath: url.path, contents: nil) {
-            handle = try? FileHandle(forWritingTo: url)
+        // A launch-unique suffix and exclusive creation: two launches in the same second
+        // must not share (and truncate) one log (CR-027).
+        let stamp = launch.string(from: Date())
+        let unique = UUID().uuidString.prefix(8).lowercased()
+        fileName = "probe-events-\(stamp)-\(unique).log"
+        if let url = Self.documentsURL?.appendingPathComponent(fileName) {
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+            if fd >= 0 { handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
         }
         append("log opened \(fileName) (\(ProcessInfo.processInfo.operatingSystemVersionString))"
             + (handle == nil ? " WARNING: file not writable, on-screen only" : ""))

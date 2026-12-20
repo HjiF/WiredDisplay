@@ -99,12 +99,20 @@ final class CursorEcho: @unchecked Sendable {
         lastImageKey = key
         let size = image.size
         let hot = cursor.hotSpot // top-left origin in image points
-        guard let tiff = image.tiffRepresentation else { return }
+        // A failed conversion clears the key so the next poll tries again;
+        // an image too large to send keeps it, so it is not retried (CR-020).
+        guard let tiff = image.tiffRepresentation else {
+            lastImageKey = 0
+            return
+        }
         let send = self.send
-        queue.async {
+        queue.async { [weak self] in
             guard let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]),
-                  png.count <= CursorImage.maxPNGBytes else { return }
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                DispatchQueue.main.async { if self?.lastImageKey == key { self?.lastImageKey = 0 } }
+                return
+            }
+            guard png.count <= CursorImage.maxPNGBytes else { return }
             let rawW = Float(size.width / display.width)
             let rawH = Float(size.height / display.height)
             let rawHotX = size.width > 0 ? Float(hot.x / size.width) : 0

@@ -39,6 +39,7 @@ static NSError *WDError(WDVirtualDisplayError code, NSString *message) {
 @protocol WDPrivateDisplaySettings <NSObject>
 - (void)setHiDPI:(unsigned int)value;
 - (void)setModes:(NSArray *)modes;
+- (void)setRefreshDeadline:(double)value;
 @end
 
 @protocol WDPrivateDisplay <NSObject>
@@ -114,6 +115,14 @@ static BOOL WDHasPrimarySetters(void) {
     return YES;
 }
 
+static BOOL WDHasRefreshDeadlineSetter(void) {
+    Class cls = objc_getClass("CGVirtualDisplaySettings");
+    if (cls == Nil) return NO;
+    Method m = class_getInstanceMethod(cls, sel_registerName("setRefreshDeadline:"));
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    return enc != NULL && strcmp(enc, "v24@0:8d16") == 0;
+}
+
 static id<WDPrivateDisplayDescriptor> WDMakeDescriptor(WDVirtualDisplayConfig *config, dispatch_queue_t queue) {
     id<WDPrivateDisplayDescriptor> descriptor = [[objc_getClass("CGVirtualDisplayDescriptor") alloc] init];
     [descriptor setName:config.name];
@@ -124,9 +133,9 @@ static id<WDPrivateDisplayDescriptor> WDMakeDescriptor(WDVirtualDisplayConfig *c
         maxWide = MAX(maxWide, (uint32_t)size.width * factor);
         maxHigh = MAX(maxHigh, (uint32_t)size.height * factor);
     }
-    // Square headroom lets landscape/portrait rotations resize in place without
-    // exceeding the immutable descriptor bounds.
-    uint32_t maxAxis = MIN(MAX(maxWide, maxHigh), 8192);
+    // Square headroom lets landscape/portrait rotations and multi-window -> fullscreen
+    // resizes update in place without exceeding the immutable descriptor bounds.
+    uint32_t maxAxis = MIN(MAX(MAX(maxWide, maxHigh), config.maxPixelsHint), 8192);
     [descriptor setMaxPixelsWide:maxAxis];
     [descriptor setMaxPixelsHigh:maxAxis];
     [descriptor setSizeInMillimeters:config.sizeInMillimeters];
@@ -165,6 +174,9 @@ static id<WDPrivateDisplaySettings> WDMakeSettings(WDVirtualDisplayConfig *confi
     }
     id<WDPrivateDisplaySettings> settings = [[objc_getClass("CGVirtualDisplaySettings") alloc] init];
     [settings setHiDPI:config.hiDPI ? 1 : 0];
+    if (config.refreshDeadline > 0.0 && WDHasRefreshDeadlineSetter()) {
+        [settings setRefreshDeadline:config.refreshDeadline];
+    }
     [settings setModes:modes];
     return settings;
 }
@@ -176,6 +188,7 @@ static BOOL WDConfigIsValid(WDVirtualDisplayConfig *config) {
     BOOL mmOK = isfinite(config.sizeInMillimeters.width) && isfinite(config.sizeInMillimeters.height) &&
                 config.sizeInMillimeters.width > 0 && config.sizeInMillimeters.height > 0;
     BOOL rateOK = isfinite(config.refreshRate) && config.refreshRate >= 24.0 && config.refreshRate <= 120.0;
+    BOOL deadlineOK = isfinite(config.refreshDeadline) && config.refreshDeadline >= 0.0 && config.refreshDeadline <= 0.1;
     BOOL modesOK = config.modeSizes.count <= 8;
     unsigned int factor = config.hiDPI ? 2 : 1;
     for (NSValue *value in config.modeSizes) {
@@ -183,7 +196,7 @@ static BOOL WDConfigIsValid(WDVirtualDisplayConfig *config) {
         if (!(size.width >= 320 && size.height >= 240 && size.width * factor <= 8192 && size.height * factor <= 8192 &&
               size.width == floor(size.width) && size.height == floor(size.height))) modesOK = NO;
     }
-    return sizeOK && mmOK && rateOK && modesOK && config.name.length > 0;
+    return sizeOK && mmOK && rateOK && deadlineOK && modesOK && config.name.length > 0;
 }
 
 BOOL WDVirtualDisplayDebugSupportObjectsAreReleased(void) {
@@ -226,6 +239,7 @@ BOOL WDVirtualDisplayDebugSupportObjectsAreReleased(void) {
 
 @synthesize displayID = _displayID;
 @synthesize appliedWideColor = _appliedWideColor;
+@synthesize appliedRefreshDeadline = _appliedRefreshDeadline;
 
 + (instancetype)createWithConfig:(WDVirtualDisplayConfig *)config error:(NSError **)error {
     NSError *unavailable = WDVirtualDisplayCheckAvailability();
@@ -268,6 +282,7 @@ BOOL WDVirtualDisplayDebugSupportObjectsAreReleased(void) {
         handle->_display = display;
         handle->_displayID = displayID;
         handle->_appliedWideColor = config.wideColor && WDHasPrimarySetters();
+        handle->_appliedRefreshDeadline = config.refreshDeadline > 0.0 && WDHasRefreshDeadlineSetter();
     } @catch (NSException *exception) {
         // An exception from private code must not unwind into Swift.
         handle->_display = nil;
@@ -310,6 +325,7 @@ BOOL WDVirtualDisplayDebugSupportObjectsAreReleased(void) {
                 if (error) *error = WDError(WDVirtualDisplayErrorApplySettingsFailed, @"applySettings: returned NO");
                 return NO;
             }
+            _appliedRefreshDeadline = config.refreshDeadline > 0.0 && WDHasRefreshDeadlineSetter();
             return YES;
         } @catch (NSException *exception) {
             if (error) {

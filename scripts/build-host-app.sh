@@ -96,8 +96,16 @@ if [[ ! -d "$SRC" ]]; then
     exit 1
 fi
 # Replace the whole bundle: copying over an older one could leave its files behind.
+# Copy next to it first, so a failed copy leaves the installed driver in place (CR-043).
+STAGED="$DEST.installing"
+sudo rm -rf "$STAGED"
+if ! sudo ditto "$SRC" "$STAGED" || [[ ! -f "$STAGED/Contents/Info.plist" ]]; then
+    sudo rm -rf "$STAGED"
+    echo "Could not copy the driver; the installed one (if any) is unchanged."
+    exit 1
+fi
 sudo rm -rf "$DEST"
-sudo ditto "$SRC" "$DEST"
+sudo mv "$STAGED" "$DEST"
 # Remove Gatekeeper quarantine inherited from downloaded DMGs so coreaudiod loads the HAL plugin.
 sudo xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 sudo chown -R root:wheel "$DEST"
@@ -105,8 +113,17 @@ sudo chmod -R a+rX "$DEST"
 sudo killall coreaudiod || true
 sleep 1.5
 echo
-if system_profiler SPAudioDataType 2>/dev/null | grep -q "iPad Speaker"; then
+AUDIO_DEVICES="$(system_profiler SPAudioDataType 2>/dev/null || true)"
+HAS_SPEAKER=0; HAS_MIC=0
+grep -q "iPad Speaker" <<<"$AUDIO_DEVICES" && HAS_SPEAKER=1
+grep -q "iPad Microphone" <<<"$AUDIO_DEVICES" && HAS_MIC=1
+if [[ $HAS_SPEAKER == 1 && $HAS_MIC == 1 ]]; then
     echo "Done. Verified: \"iPad Speaker\" and \"iPad Microphone\" are active in Core Audio."
+elif [[ $HAS_SPEAKER == 1 || $HAS_MIC == 1 ]]; then
+    # Check each device on its own (CR-044).
+    [[ $HAS_SPEAKER == 1 ]] && echo "Done. \"iPad Speaker\" is active; \"iPad Microphone\" is not yet."
+    [[ $HAS_MIC == 1 ]] && echo "Done. \"iPad Microphone\" is active; \"iPad Speaker\" is not yet."
+    echo "If it stays missing, reboot your Mac once so Core Audio reloads HAL plugins."
 else
     echo "Done. Open the WiredDisplay menu bar panel (Audio tab) to confirm the driver is active."
     echo "If it still shows Not active, reboot your Mac once so Core Audio reloads HAL plugins."
@@ -196,7 +213,30 @@ if [[ -f "$HOST_PROFILE" && "$IDENTITY" != "-" ]]; then
     mkdir -p "$APP/Contents/Library/SystemExtensions"
     OUT="$APP/Contents/Library/SystemExtensions" CAMERA_PROFILE="$CAMERA_PROFILE" ./scripts/build-camera-extension.sh >/dev/null
   fi
+  if [[ "${WD_AUDIO_DEXT:-0}" == "1" ]]; then
+    mkdir -p "$APP/Contents/Library/SystemExtensions"
+    dext_rc=0
+    OUT="$APP/Contents/Library/SystemExtensions" SIGN_IDENTITY="$IDENTITY" AUDIO_DEXT_PROFILE="${AUDIO_DEXT_PROFILE:-}" ./scripts/build-audio-dext.sh >/dev/null || dext_rc=$?
+    if [[ "$dext_rc" -eq 2 ]]; then
+      echo "note: skipping optional AudioDriverKit .dext embed (provisioning profile not found)" >&2
+    elif [[ "$dext_rc" -ne 0 ]]; then
+      exit "$dext_rc"
+    fi
+  fi
 fi
+
+# CL-014: a Developer ID build pins its own team for in-app updates; other
+# builds get none and cannot install updates themselves. Read from the
+# signing certificate, so no team ID is written in this repository.
+UPDATE_TEAM_ID=""
+if [[ "$IDENTITY" != "-" ]]; then
+  IDENTITY_LINE="$(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id || index($0, "\"" id "\"") {print; exit}')"
+  if [[ "$IDENTITY_LINE" == *"Developer ID Application"* ]]; then
+    UPDATE_TEAM_ID="$(sed -nE 's/.*\(([A-Z0-9]{8,12})\)".*/\1/p' <<<"$IDENTITY_LINE")"
+  fi
+fi
+UPDATE_TEAM_PLIST=""
+[[ -n "$UPDATE_TEAM_ID" ]] && UPDATE_TEAM_PLIST="  <key>WDUpdateTeamID</key><string>${UPDATE_TEAM_ID}</string>"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -204,21 +244,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>${HOST_BUNDLE_ID}</string>
+${UPDATE_TEAM_PLIST}
   <key>CFBundleName</key><string>WiredDisplayHost</string>
   <key>CFBundleDisplayName</key><string>WiredDisplay</string>
   <key>CFBundleExecutable</key><string>WiredDisplayHost</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.5.18</string>
-  <key>CFBundleVersion</key><string>34</string>
+  <key>CFBundleShortVersionString</key><string>0.5.19</string>
+  <key>CFBundleVersion</key><string>35</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>WiredDisplay records the "iPad Speaker" loopback device to send Mac audio to your iPad. It does not record your Mac's own microphone.</string>
   <key>NSSystemExtensionUsageDescription</key>
-  <string>WiredDisplay uses a Camera System Extension to make your iPad camera available as a native Mac webcam in Zoom, FaceTime, and other apps.</string>
+  <string>WiredDisplay uses System Extensions to make your iPad camera available as a native Mac webcam and to provide the optional virtual audio driver for iPad Speaker and iPad Microphone.</string>
 </dict>
 </plist>
 PLIST
@@ -262,6 +303,14 @@ if [[ -f "$INSTALL_DIR/WiredDisplayHost.app/Contents/Info.plist" && "${ALLOW_BUN
   fi
 fi
 if pgrep -x WiredDisplayHost >/dev/null; then echo "note: WiredDisplayHost is running; quit it before launching the new build"; fi
+# Copy and verify next to the installed app first, so a failed copy leaves it in place (CR-043).
+STAGED_APP="$INSTALL_DIR/.WiredDisplayHost.installing.app"
+rm -rf "$STAGED_APP"
+if ! ditto "$APP" "$STAGED_APP" || ! codesign --verify --deep --strict "$STAGED_APP" >/dev/null 2>&1; then
+  rm -rf "$STAGED_APP"
+  echo "error: could not copy or verify the new app; $INSTALL_DIR/WiredDisplayHost.app is unchanged" >&2
+  exit 1
+fi
 rm -rf "$INSTALL_DIR/WiredDisplayHost.app"
-ditto "$APP" "$INSTALL_DIR/WiredDisplayHost.app"
+mv "$STAGED_APP" "$INSTALL_DIR/WiredDisplayHost.app"
 echo "installed $INSTALL_DIR/WiredDisplayHost.app — run it with: open \"$INSTALL_DIR/WiredDisplayHost.app\""

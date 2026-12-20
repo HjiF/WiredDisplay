@@ -1,0 +1,34 @@
+// WiredDisplayAudioDriver.iig — AudioDriverKit virtual audio driver (K-010).
+// Publishes two one-way loopback channels across four IOUserAudioDevice
+// instances (matching HAL D-017/D-032):
+//   - "iPad Speaker (DriverKit)"         (output, visible, volume+mute) -> speaker ring
+//   - "iPad Speaker Tap (DriverKit)"     (input,  hidden)               <- speaker ring
+//   - "iPad Microphone Feed (DriverKit)" (output, hidden)               -> mic ring
+//   - "iPad Microphone (DriverKit)"      (input,  visible)              <- mic ring
+
+#ifndef WiredDisplayAudioDriver_h
+#define WiredDisplayAudioDriver_h
+
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
+#include <AudioDriverKit/IOUserAudioDriver.iig>
+
+class WiredDisplayAudioDriver : public IOUserAudioDriver
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+
+    virtual kern_return_t Start(IOService* provider) override;
+    virtual kern_return_t Stop(IOService* provider) override;
+
+    virtual kern_return_t StartDevice(IOUserAudioObjectID in_object_id,
+                                      IOUserAudioStartStopFlags in_flags) LOCALONLY override;
+    virtual kern_return_t StopDevice(IOUserAudioObjectID in_object_id,
+                                     IOUserAudioStartStopFlags in_flags) LOCALONLY override;
+
+    virtual void ClockTimerFired(OSAction* action, uint64_t time) TYPE(IOTimerDispatchSource::TimerOccurred);
+};
+
+#endif /* WiredDisplayAudioDriver_h */

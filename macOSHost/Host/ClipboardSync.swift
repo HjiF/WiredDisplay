@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import os
+import WDHostCore
 import WDSession
 
 /// Bidirectional plain-text clipboard sync over WiredDisplay's encrypted USB-C / Wi-Fi `SecureChannel`.
@@ -24,7 +25,7 @@ final class ClipboardSync: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "dev.wireddisplay.clipboard", qos: .utility)
     private let stateLock = OSAllocatedUnfairLock(initialState: (
-        enabled: UserDefaults.standard.object(forKey: ClipboardSync.enabledKey) as? Bool ?? true,
+        enabled: UserDefaults.standard.object(forKey: ClipboardSync.enabledKey) as? Bool ?? ClipboardSyncDefault.newInstall,
         activePeers: 0,
         lastChangeCount: NSPasteboard.general.changeCount,
         lastHash: Data()
@@ -33,6 +34,17 @@ final class ClipboardSync: @unchecked Sendable {
 
     var onLocalCopy: (@Sendable (String) -> Void)?
     var isScreenLocked: (@Sendable () -> Bool)?
+
+    /// Stores the starting value once, before anything else writes defaults at launch:
+    /// off for a new install, on for an install that ran an earlier version (P-050).
+    static func applyLaunchDefault(_ defaults: UserDefaults = .standard) {
+        let stored = defaults.object(forKey: enabledKey) as? Bool
+        let domain = Bundle.main.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) } ?? [:]
+        let keys = Set(domain.keys)
+        guard let value = ClipboardSyncDefault.valueToStore(stored: stored, storedKeys: keys) else { return }
+        defaults.set(value, forKey: enabledKey)
+        Log.info("clipboard: Shared Clipboard starts \(value ? "on (earlier install)" : "off (new install)")")
+    }
 
     var isEnabled: Bool {
         stateLock.withLock { $0.enabled }

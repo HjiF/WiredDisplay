@@ -93,6 +93,9 @@ final class HostController: @unchecked Sendable {
         /// Diagnostics (D-036): run at this rate even above the iPad's own
         /// maximum, to test the high-refresh path on a 60 Hz iPad.
         var forceRefresh: Int?
+        /// Diagnostics (K-035): optional CGVirtualDisplaySettings.refreshDeadline in ms
+        /// (e.g. 4.0 to match macOS 27 Sidecar) for 60/120 Hz pacing A/B tests. nil = unset.
+        var refreshDeadlineMs: Double?
         /// sRGB by default (BUG-033): the iPad renders P3-tagged frames as if
         /// sRGB (measured 29 % less saturation). `--color p3` stays experimental.
         var displayP3 = false
@@ -125,17 +128,6 @@ final class HostController: @unchecked Sendable {
     static let transportModeKey = "transportMode"
     static var savedTransportMode: TransportMode {
         UserDefaults.standard.string(forKey: transportModeKey).flatMap(TransportMode.init(rawValue:)) ?? .usbOnly
-    }
-
-    /// USB serials of Android devices the user explicitly opted in for USB-C AOA mode.
-    static let aoaApprovedSerialsKey = "aoaApprovedSerials"
-    static func aoaApprovedSerials() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: aoaApprovedSerialsKey) ?? [])
-    }
-    static func setAoaApproved(_ serial: String, approved: Bool) {
-        var current = aoaApprovedSerials()
-        if approved { current.insert(serial) } else { current.remove(serial) }
-        UserDefaults.standard.set(Array(current).sorted(), forKey: aoaApprovedSerialsKey)
     }
 
     private let options: Options
@@ -202,6 +194,15 @@ final class HostController: @unchecked Sendable {
     var onClipboardTextReceived: (@Sendable (String) -> Void)?
     /// Called when the iPad sends or updates its Touch ID / Face ID public key.
     var onBiometricKeyChanged: (@Sendable () -> Void)?
+    /// Asks the user (main thread) whether a paired iPad's new Face ID key may
+    /// replace the pinned one: (iPad name, short key fingerprint, decision) (CL-010).
+    var onBiometricKeyChangeNeedsApproval: (@Sendable (String, String, @escaping @Sendable (Bool) -> Void) -> Void)?
+
+    private func acceptBiometricKey(_ key: [UInt8]) {
+        biometricKeyLock.withLock { $0 = key }
+        PamBridgeServer.recordBiometricPublicKey(key)
+        onBiometricKeyChanged?()
+    }
     /// Called when the user taps 1-tap "Unlock Mac" on the iPad while the Mac is locked.
     var onRemoteUnlockRequested: (@Sendable (HostController) -> Void)?
 
@@ -222,6 +223,15 @@ final class HostController: @unchecked Sendable {
             guard trusted, let socket, !socket.isClosed,
                   peerHello?.codecs.contains(.clipboardSync) == true else { return }
             send(.clipboardText(text), on: socket)
+        }
+    }
+
+    /// Tells this iPad whether Shared Clipboard is on, so it sends copied text only then (CL-016).
+    func sendClipboardState(_ enabled: Bool) {
+        queue.async { [self] in
+            guard trusted, let socket, !socket.isClosed,
+                  peerHello?.codecs.contains(.clipboardSync) == true else { return }
+            send(.clipboardState(enabled: enabled), on: socket)
         }
     }
 
@@ -330,6 +340,7 @@ final class HostController: @unchecked Sendable {
     private var lastHeardUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lastSentVolume: (level: Float, muted: Bool)?
     private var audio: HostAudioBridge?
+    private let activeBridgeLock = OSAllocatedUnfairLock<HostAudioBridge?>(initialState: nil)
     private static let cachedHostName: String = Host.current().localizedName ?? "Mac"
     private let helloArrived = DispatchSemaphore(value: 0)
     /// The client's proven identity, and whether WE trust it yet. Until then,
@@ -421,7 +432,7 @@ final class HostController: @unchecked Sendable {
     }
 
     private let sessionStatus = OSAllocatedUnfairLock(initialState: SessionStatus())
-    /// Negotiated USB link speed for the active usbmuxd session (nil on Wi-Fi/AOA/ADB or when unknown).
+    /// Negotiated USB link speed for the active usbmuxd session (nil on Wi-Fi or when unknown).
     private let activeUSBLinkSpeedBps = OSAllocatedUnfairLock<Int?>(initialState: nil)
     /// Lock-protected weak-free references for non-blocking live telemetry reads from `@MainActor`.
     private let telemetryRefs = OSAllocatedUnfairLock<(encoder: VideoEncoder?, socket: (any FramedTransport)?)>(initialState: (nil, nil))
@@ -637,11 +648,12 @@ final class HostController: @unchecked Sendable {
 
     private static let hideControlsButtonKey = "wd.hideIPadControlsButton"
     static var hideIPadControlsButton: Bool {
-        UserDefaults.standard.bool(forKey: hideControlsButtonKey)
+        get { UserDefaults.standard.bool(forKey: hideControlsButtonKey) }
+        set { UserDefaults.standard.set(newValue, forKey: hideControlsButtonKey) } // one owner of the key (B05b-05)
     }
 
     func setHideIPadControlsButton(_ hidden: Bool) {
-        UserDefaults.standard.set(hidden, forKey: Self.hideControlsButtonKey)
+        Self.hideIPadControlsButton = hidden
         videoQueue.async { [self] in
             guard let socket = video?.socket, !socket.isClosed else { return }
             send(.controlsButtonHidden(hidden), on: socket)
@@ -761,6 +773,14 @@ final class HostController: @unchecked Sendable {
     /// True when the active limit was learned dynamically (can be retried by the user).
     var canResetDecodeLimits: Bool {
         peerLimits.withLock { !$0.learned.isEmpty }
+    }
+
+    /// Ends the live session if it belongs to a device the user just forgot (CL-002).
+    func endSession(ifPeerIn fingerprints: Set<String>?) {
+        queue.async { [self] in
+            guard let peer = activePeerFingerprint, fingerprints?.contains(peer) ?? true else { return }
+            socket?.close("paired device forgotten by the user")
+        }
     }
 
     func forgetDecodeLimits() {
@@ -938,6 +958,19 @@ final class HostController: @unchecked Sendable {
               let placement = SpeakerPlacement(rawValue: raw) else { return .standard }
         return placement
     }
+    static let bothSpeakersFollowDisplayKey = "bothSpeakersFollowDisplay"
+    static var bothSpeakersFollowDisplay: Bool {
+        UserDefaults.standard.bool(forKey: bothSpeakersFollowDisplayKey)
+    }
+
+    var effectiveBothSpeakersPlacement: SpeakerPlacement {
+        let pos = sessionStatus.withLock { $0.displayPosition }
+        return SpeakerPlacement.effective(
+            manual: Self.bothSpeakersPlacement,
+            followDisplay: Self.bothSpeakersFollowDisplay,
+            displayPosition: pos
+        )
+    }
 
     /// Updates the local Mac speaker mirror to match UserDefaults for this controller's active transport.
     func updateBothSpeakers() {
@@ -945,7 +978,7 @@ final class HostController: @unchecked Sendable {
         let isWiFi = status.activeTransport == .wifi
         let delayMs = Self.bothSpeakersDelayMs(isWiFi: isWiFi)
         let gain = Float(Self.bothSpeakersBalance)
-        let placement = Self.bothSpeakersPlacement
+        let placement = effectiveBothSpeakersPlacement
         queue.async { [self] in
             guard let audio else { return }
             audioQueue.async { audio.setLocalMirror(enabled: enabled, delayMs: delayMs, gain: gain, placement: placement) }
@@ -1016,6 +1049,7 @@ final class HostController: @unchecked Sendable {
     private let wakeSignal = DispatchSemaphore(value: 0)
     private let runLoopWake = DispatchSemaphore(value: 0)
     private let resetBackoff = OSAllocatedUnfairLock(initialState: false)
+    private let lastClientByeReason = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// Accessed on `audioQueue`: speaker tap paused during display sleep so
     /// coreaudiod releases its idle-sleep assertion (PLW-06).
     private var speakerPausedForDisplaySleep = false
@@ -1101,6 +1135,11 @@ final class HostController: @unchecked Sendable {
         queue.sync { peerHello } ?? fallback
     }
 
+    /// True once the first encoded video frame has been handed to the transport in
+    /// the current session (K-021: Mac Setup Assistant marks Done only after a frame is sent).
+    private let firstFrameSentLock = OSAllocatedUnfairLock(initialState: FirstFrameMark())
+    var hasSentFirstVideoFrame: Bool { firstFrameSentLock.withLock { $0.sent } }
+
     /// videoQueue: the session whose video waits for Screen Recording; cleared by `stopVideo`.
     private var awaitingScreenRecording: ObjectIdentifier?
 
@@ -1114,7 +1153,7 @@ final class HostController: @unchecked Sendable {
             onState(.paused("Screen Recording not granted"))
             queue.async { [self] in
                 guard !socket.isClosed else { return }
-                send(.hostNotice("Allow Screen Recording for WiredDisplayHost on the Mac (System Settings › Privacy & Security). The picture starts by itself."),
+                send(.hostNotice(FirstRunCopy.macScreenRecordingNoticeForIPad),
                      on: socket)
             }
         }
@@ -1216,14 +1255,25 @@ final class HostController: @unchecked Sendable {
 
     // MARK: lifecycle
 
-    /// Records the last failed Direct Wi-Fi (awdl0) dial so router -> Direct Wi-Fi auto-upgrade
-    /// cools down for 60 s instead of flapping when AWDL is unreachable.
-    private let lastDirectWiFiFailure = OSAllocatedUnfairLock<TimeInterval>(initialState: -.infinity)
+    /// User preference for automatic router Wi-Fi -> Direct Wi-Fi (awdl0) upgrade (BUG-043).
+    /// Enabled by default; users on stable 5/6 GHz routers can turn it off to avoid AWDL radio switches.
+    static let autoUpgradeDirectWiFiKey = "autoUpgradeDirectWiFi"
+    static var autoUpgradeDirectWiFi: Bool {
+        get { UserDefaults.standard.object(forKey: autoUpgradeDirectWiFiKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: autoUpgradeDirectWiFiKey) }
+    }
+
+    /// Exponential backoff policy for Direct Wi-Fi (awdl0) dial & auto-upgrade (BUG-043):
+    /// cools down 5 min -> 15 min -> 30 min after AWDL stalls or failures so stable router Wi-Fi stays up.
+    private let directWiFiPolicy = OSAllocatedUnfairLock(initialState: DirectWiFiUpgradePolicy())
+
+    func resetDirectWiFiCooldown() {
+        directWiFiPolicy.withLock { $0.reset() }
+    }
 
     private func runLoop() {
         var backoff: TimeInterval = 1
         var bonjour: BonjourBrowser?
-        var aoaSwitchAttempted: [UInt32: Date] = [:]
         defer { bonjour?.stop() }
 
         while !isStopping {
@@ -1238,8 +1288,10 @@ final class HostController: @unchecked Sendable {
                     if !peers.isEmpty { wake.signal() }
                     guard let self, peers.contains(where: { $0.directInterface != nil }) else { return }
                     let now = ProcessInfo.processInfo.systemUptime
-                    let lastFail = self.lastDirectWiFiFailure.withLock { $0 }
-                    guard now - lastFail >= 60 else { return }
+                    let allowUpgrade = self.directWiFiPolicy.withLock {
+                        $0.allowsDirect(now: now, autoUpgradeEnabled: Self.autoUpgradeDirectWiFi)
+                    }
+                    guard allowUpgrade else { return }
                     // Sidecar-style priority: if we fell back to router Wi-Fi before AWDL woke up,
                     // automatically upgrade to Direct Wi-Fi (awdl0) the moment it appears.
                     self.queue.async { [weak self] in
@@ -1261,15 +1313,11 @@ final class HostController: @unchecked Sendable {
             var sessionRan = false
             var seenWiredSerials: Set<String> = []
 
-            // Always prefer USB-C whenever allowed and available (Apple usbmuxd, Android AOA, or ADB).
+            // Always prefer USB-C whenever allowed and available.
             if mode.allowsUSB {
-                let isAdbBound = deviceSerial.flatMap(AdbClient.stripPrefix) != nil
-                let isAoaBound = deviceSerial.flatMap(AoaClient.stripPrefix) != nil
-                let wired = (isAdbBound || isAoaBound) ? [] : pollWiredDevicesOnce()
+                let wired = pollWiredDevicesOnce()
                 let mine = deviceSerial.map { serial in wired.filter { $0.serialNumber == serial } } ?? wired
                 seenWiredSerials = Set(mine.map(\.serialNumber))
-                let aoaDevices = isAdbBound ? [] : pollAoaDevicesOnce()
-                let adbDevices = isAoaBound ? [] : pollAdbDevicesOnce()
 
                 if !mine.isEmpty {
                     let devices = UsbmuxDevice.preferring(serial: lastGoodSerial, in: mine)
@@ -1289,64 +1337,14 @@ final class HostController: @unchecked Sendable {
                         break
                     }
                 }
-                if !sessionRan && !aoaDevices.isEmpty {
-                    let activeLocations = Set(aoaDevices.map(\.locationID))
-                    aoaSwitchAttempted = aoaSwitchAttempted.filter { activeLocations.contains($0.key) }
-                    onState(.connecting)
-                    for device in aoaDevices where !isStopping && !systemAsleep.withLock({ $0 }) {
-                        if !device.inAccessoryMode {
-                            // Opt-in only: never switch an Android phone out of MTP/charging unless user approved it.
-                            guard Self.aoaApprovedSerials().contains(device.serial) else { continue }
-                            if let last = aoaSwitchAttempted[device.locationID], Date().timeIntervalSince(last) < 30 {
-                                continue
-                            }
-                            aoaSwitchAttempted[device.locationID] = Date()
-                            do {
-                                try AoaClient.switchToAccessory(device)
-                                Log.info("AOA: switched approved Android device \(device.serial) to accessory mode; waiting for re-enumeration")
-                                Thread.sleep(forTimeInterval: 1.5)
-                            } catch {
-                                Log.warn("AOA: switch failed for \(device.serial): \(error)")
-                            }
-                            continue
-                        }
-                        do {
-                            try runAoaSession(device)
-                            sessionRan = true
-                            onState(.backingOff("Android USB AOA session ended"))
-                        } catch {
-                            sessionRan = true
-                            Log.warn("Android USB AOA session ended with error: \(error)")
-                            onState(.backingOff("\(error)"))
-                        }
-                        break
-                    }
-                }
-                if !sessionRan && !adbDevices.isEmpty {
-                    onState(.connecting)
-                    for device in adbDevices where !isStopping && !systemAsleep.withLock({ $0 }) {
-                        do {
-                            try runAdbSession(device)
-                            sessionRan = true
-                            onState(.backingOff("Android USB session ended"))
-                        } catch SessionError.notListening {
-                            continue
-                        } catch {
-                            sessionRan = true
-                            Log.warn("Android USB session ended with error: \(error)")
-                            onState(.backingOff("\(error)"))
-                        }
-                        break
-                    }
-                }
                 if !sessionRan && mode == .usbOnly {
-                    if !mine.isEmpty || !aoaDevices.isEmpty || !adbDevices.isEmpty {
-                        let total = mine.count + aoaDevices.count + adbDevices.count
+                    if !mine.isEmpty {
+                        let total = mine.count
                         let which = total == 1 ? "the device" : "any of the \(total) cabled devices"
                         noteWait("nothing listens on port \(SessionConstants.clientPort) on \(which) (WiredDisplay app not open or not in front?)")
                     } else {
                         if isStopping { break }
-                        noteWait("waiting for device \(deviceSerial ?? "iPad or Android") on USB")
+                        noteWait("waiting for device \(deviceSerial ?? "iPad") on USB")
                     }
                     onState(.waitingForDevice)
                     _ = runLoopWake.wait(timeout: .now() + 1)
@@ -1368,9 +1366,13 @@ final class HostController: @unchecked Sendable {
                     func candidates() -> [WiFiConnectionPriority.Candidate] {
                         peers.map { .init(id: $0.id, hasDirectLink: $0.directInterface != nil) }
                     }
+                    let preferDirect = directWiFiPolicy.withLock {
+                        $0.allowsDirect(now: discoveryStarted, autoUpgradeEnabled: Self.autoUpgradeDirectWiFi)
+                    }
                     var newUSBAppeared = false
                     while WiFiConnectionPriority.shouldWaitForDirect(candidates(),
-                              elapsed: ProcessInfo.processInfo.systemUptime - discoveryStarted),
+                              elapsed: ProcessInfo.processInfo.systemUptime - discoveryStarted,
+                              preferDirect: preferDirect),
                           !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode {
                         if mode.allowsUSB,
                            pollWiredDevicesOnce().contains(where: { !seenWiredSerials.contains($0.serialNumber) }) {
@@ -1388,21 +1390,32 @@ final class HostController: @unchecked Sendable {
                     for peer in peers {
                         Log.info("Bonjour: \(peer.name) \(peer.directInterface.map { "on the direct link \($0.name)" } ?? "only through the router")")
                     }
-                    let attempts = WiFiConnectionPriority.attempts(for: candidates())
+                    let attempts = WiFiConnectionPriority.attempts(for: candidates(), preferDirect: preferDirect)
                     for attempt in attempts {
                         guard !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { break }
                         guard let peer = peers.first(where: { $0.id == attempt.peerID }) else { continue }
                         let direct = attempt.direct ? peer.directInterface : nil
                         if attempt.direct && direct == nil { continue }
+                        let attemptStart = ProcessInfo.processInfo.systemUptime
                         do {
-                            try runWiFiSession(peer, via: direct)
-                            if attempt.direct { lastDirectWiFiFailure.withLock { $0 = -.infinity } }
+                            let closeReason = try runWiFiSession(peer, via: direct)
+                            if attempt.direct {
+                                let now = ProcessInfo.processInfo.systemUptime
+                                let duration = now - attemptStart
+                                if let cooldown = directWiFiPolicy.withLock({
+                                    $0.recordSessionEnd(duration: duration, reason: closeReason, now: now)
+                                }) {
+                                    Log.info("Direct Wi-Fi (awdl0) ended (\(closeReason), \(Int(duration)) s); staying on router Wi-Fi for \(Int(cooldown)) s")
+                                }
+                            }
                             sessionRan = true
                             onState(.backingOff("Wi-Fi session ended"))
                             break
                         } catch {
                             if attempt.direct {
-                                lastDirectWiFiFailure.withLock { $0 = ProcessInfo.processInfo.systemUptime }
+                                let now = ProcessInfo.processInfo.systemUptime
+                                let cooldown = directWiFiPolicy.withLock { $0.recordFailure(now: now) }
+                                Log.info("Direct Wi-Fi (awdl0) dial failed; cooling down for \(Int(cooldown)) s")
                             }
                             Log.warn("\(attempt.direct ? "direct Wi-Fi" : "Wi-Fi fallback") to \(peer.name) ended: \(error)")
                         }
@@ -1415,7 +1428,23 @@ final class HostController: @unchecked Sendable {
                          ? "waiting for WiredDisplay iPad on local Wi-Fi (_wireddisplay._tcp)"
                          : "waiting for iPad on USB-C or local Wi-Fi")
                 onState(.waitingForDevice)
-                _ = runLoopWake.wait(timeout: .now() + 1)
+                let byeReason = lastClientByeReason.withLock { reason -> String? in
+                    defer { reason = nil }
+                    return reason
+                }
+                let calmDelay: TimeInterval
+                if let byeReason, byeReason.contains("unpaired") {
+                    calmDelay = 8.0
+                } else if let byeReason,
+                          byeReason.contains("targeting another Mac")
+                            || byeReason.contains("switching Mac")
+                            || byeReason.contains("waiting for selection")
+                            || byeReason.contains("pairing new Mac") {
+                    calmDelay = 4.0
+                } else {
+                    calmDelay = 1.0
+                }
+                _ = runLoopWake.wait(timeout: .now() + calmDelay)
                 continue
             }
             // Skip backoff sleep immediately if a mode switch, wake, or upgrade requested it.
@@ -1439,33 +1468,11 @@ final class HostController: @unchecked Sendable {
         return DeviceClaimFilter.filterUSB(wired, serial: \.serialNumber, boundSerial: deviceSerial, claimedByOthers: claimed)
     }
 
-    private func pollAoaDevicesOnce() -> [AoaDevice] {
-        let all = AoaClient.listDevices()
-        let claimed = deviceSerial == nil ? (claimedUSBSerials?() ?? []) : []
-        return DeviceClaimFilter.filterUSB(all, serial: \.fleetSerial, boundSerial: deviceSerial, claimedByOthers: claimed)
-    }
-
-    private func pollAdbDevicesOnce() -> [AdbDevice] {
-        guard let devices = try? AdbClient.listDevices() else { return [] }
-        let wired = AdbDevice.wiredOnly(devices)
-        let claimed = deviceSerial == nil ? (claimedUSBSerials?() ?? []) : []
-        return DeviceClaimFilter.filterUSB(wired, serial: \.fleetSerial, boundSerial: deviceSerial, claimedByOthers: claimed)
-    }
-
-    /// Returns true only when a wired USB-C device (Apple or Android) has WiredDisplay listening on clientPort.
+    /// Returns true only when a wired USB-C iPad has WiredDisplay listening on clientPort.
     private func hasListeningWiredDevice() -> Bool {
         for device in pollWiredDevicesOnce() {
             guard let probe = try? UsbmuxConnection() else { continue }
             if (try? probe.connect(to: device, port: SessionConstants.clientPort)) != nil {
-                return true
-            }
-        }
-        for device in pollAoaDevicesOnce() where device.inAccessoryMode {
-            return true
-        }
-        for device in pollAdbDevicesOnce() {
-            if let fd = try? AdbClient.connect(to: device.serial, clientPort: SessionConstants.clientPort) {
-                Darwin.close(fd)
                 return true
             }
         }
@@ -1646,102 +1653,8 @@ final class HostController: @unchecked Sendable {
                                 identityResult: identityResult, identityRead: identityRead)
     }
 
-    private func runAoaSession(_ device: AoaDevice) throws {
-        let descriptor = try AoaClient.openBridge(device)
-        Log.info("connected to Android device \(device.serial) over USB-C (AOA)")
-        sessionDeviceSerial = device.fleetSerial
-        let identityResult = OSAllocatedUnfairLock<DeviceIdentity?>(
-            initialState: DeviceIdentity(name: nil, productType: device.product, deviceClass: "Android")
-        )
-        let identityRead = DispatchSemaphore(value: 0)
-        identityRead.signal()
-
-        var generator = SystemRandomNumberGenerator()
-        let ended = DispatchSemaphore(value: 0)
-        let endReason = OSAllocatedUnfairLock(initialState: "")
-        let verified = DispatchSemaphore(value: 0)
-        let channel: SecureChannel
-        do {
-            channel = SecureChannel(role: .host, identity: try trust.identity())
-        } catch {
-            Darwin.close(descriptor)
-            throw error
-        }
-        let socket = FramedSocket(
-            descriptor: descriptor, sessionID: generator.next(), maxVideoFrames: 4, channel: channel,
-            onVerified: { [weak self] peer, origin in
-                guard let self else { return }
-                self.queue.async {
-                    guard self.socket === origin else { return }
-                    self.verifiedPeer = peer
-                    verified.signal()
-                }
-            },
-            onFrame: { [weak self] frame, origin in
-                guard let self else { return }
-                self.queue.async { self.handle(frame, from: origin) }
-            },
-            onClose: { [weak self] reason in
-                endReason.withLock { $0 = reason }
-                ended.signal()
-                verified.signal()
-                self?.helloArrived.signal()
-            })
-        try runTransportSession(socket: socket, ended: ended, endReason: endReason, verified: verified,
-                                identityResult: identityResult, identityRead: identityRead)
-    }
-
-    private func runAdbSession(_ device: AdbDevice) throws {
-        let descriptor: Int32
-        do {
-            descriptor = try AdbClient.connect(to: device.serial, clientPort: SessionConstants.clientPort)
-        } catch AdbClient.ClientError.failed {
-            throw SessionError.notListening
-        }
-        Log.info("connected to Android device \(device.serial) over USB (ADB), port \(SessionConstants.clientPort)")
-        sessionDeviceSerial = device.fleetSerial
-        let identityResult = OSAllocatedUnfairLock<DeviceIdentity?>(
-            initialState: DeviceIdentity(name: nil, productType: device.model, deviceClass: "Android")
-        )
-        let identityRead = DispatchSemaphore(value: 0)
-        identityRead.signal()
-
-        var generator = SystemRandomNumberGenerator()
-        let ended = DispatchSemaphore(value: 0)
-        let endReason = OSAllocatedUnfairLock(initialState: "")
-        let verified = DispatchSemaphore(value: 0)
-        let channel: SecureChannel
-        do {
-            channel = SecureChannel(role: .host, identity: try trust.identity())
-        } catch {
-            Darwin.close(descriptor)
-            throw error
-        }
-        let socket = FramedSocket(
-            descriptor: descriptor, sessionID: generator.next(), maxVideoFrames: 4, channel: channel,
-            onVerified: { [weak self] peer, origin in
-                guard let self else { return }
-                self.queue.async {
-                    guard self.socket === origin else { return }
-                    self.verifiedPeer = peer
-                    verified.signal()
-                }
-            },
-            onFrame: { [weak self] frame, origin in
-                guard let self else { return }
-                self.queue.async { self.handle(frame, from: origin) }
-            },
-            onClose: { [weak self] reason in
-                endReason.withLock { $0 = reason }
-                ended.signal()
-                verified.signal()
-                self?.helloArrived.signal()
-            })
-        try runTransportSession(socket: socket, ended: ended, endReason: endReason, verified: verified,
-                                identityResult: identityResult, identityRead: identityRead)
-    }
-
-    private func runWiFiSession(_ bonjourPeer: BonjourPeer, via direct: NWInterface?) throws {
+    @discardableResult
+    private func runWiFiSession(_ bonjourPeer: BonjourPeer, via direct: NWInterface?) throws -> String {
         Log.info("connecting to \(bonjourPeer.name) over local Wi-Fi (\(bonjourPeer.id))\(direct.map { ", direct link \($0.name)" } ?? "")")
         sessionDeviceSerial = "wifi-\(bonjourPeer.id)"
 
@@ -1779,6 +1692,20 @@ final class HostController: @unchecked Sendable {
         try runTransportSession(socket: socket, ended: ended, endReason: endReason, verified: verified,
                                 identityResult: identityResult, identityRead: identityRead,
                                 isDirectWiFi: direct != nil)
+        return endReason.withLock { $0 }
+    }
+
+    /// True while this controller has an active audio bridge running speaker or mic IO.
+    /// Lock-only read so main-thread callers never block on `queue.sync`.
+    var isAudioCallOrRecordingActive: Bool {
+        activeBridgeLock.withLock { $0?.isActiveCallOrRecording ?? false }
+    }
+
+    /// Rebinds this controller's live audio bridge (if any) to `newBackend`.
+    func setAudioBackend(_ newBackend: AudioDriverBackend) {
+        queue.async { [self] in
+            audio?.setBackend(newBackend)
+        }
     }
 
     private func runTransportSession(socket: any FramedTransport,
@@ -1793,8 +1720,9 @@ final class HostController: @unchecked Sendable {
             localMirrorEnabled: Self.bothSpeakers,
             localMirrorDelayMs: Self.bothSpeakersDelayMs(isWiFi: socket.transportKind == .wifi),
             localMirrorGain: Float(Self.bothSpeakersBalance),
-            localMirrorPlacement: Self.bothSpeakersPlacement,
+            localMirrorPlacement: effectiveBothSpeakersPlacement,
             isWiFi: socket.transportKind == .wifi,
+            backend: audioRouter.backend,
             workQueue: audioQueue
         ) { [weak socket] packet in
             socket?.send(.speaker, payload: packet.encoded())
@@ -1814,7 +1742,9 @@ final class HostController: @unchecked Sendable {
             self.socket = socket
             self.telemetryRefs.withLock { $0.socket = socket }
             self.audio = audio
+            self.activeBridgeLock.withLock { $0 = audio }
             self.abrController = abr
+            self.streamScalePolicy.reset()
             self.lastObservedVideoDrops = 0
             self.skippedForBacklog = 0
             self.smoothedRTTMs = nil
@@ -1864,10 +1794,12 @@ final class HostController: @unchecked Sendable {
                 }
                 self.videoWanted = true
                 self.audio = nil
+                self.activeBridgeLock.withLock { $0 = nil }
                 self.socket = nil
                 self.encoder = nil
                 self.telemetryRefs.withLock { $0 = (nil, nil) }
                 self.abrController = nil
+                self.streamScalePolicy.reset()
                 self.lastObservedVideoDrops = 0
                 self.trusted = false
                 self.pendingControl = []
@@ -2004,6 +1936,10 @@ final class HostController: @unchecked Sendable {
             $0.iPadModel = identity.modelName
         }
         Log.info("iPad identity: model \(identity.productType ?? "unknown") (\(identity.modelName ?? "-"))")
+        let iPadProfile = IPadSpeakerProfile.classify(modelIdentifier: identity.productType, modelName: identity.modelName)
+        queue.async { [self] in
+            self.audio?.setIPadSpeakerProfile(iPadProfile)
+        }
 
         // Idle-sleep assertions as chosen in the General tab, released when the session ends.
         awake.withLock { $0.session = name }
@@ -2032,7 +1968,8 @@ final class HostController: @unchecked Sendable {
             Log.info("unknown iPad over \(transport.rawValue) (key \(peer.fingerprint)) refused: pair over USB-C first")
             throw SessionError.pairOverUSBFirst
         }
-        if transport == .usb && trust.peers.isEmpty {
+        if TrustStore.pairsWithoutAsking(overUSB: transport == .usb, hasPeers: !trust.peers.isEmpty,
+                                         needsConfirmation: trust.pairingNeedsConfirmation) {
             try trust.trust(peer.identityKey, name: "iPad")
             Log.info("no iPad paired yet: paired this USB-C iPad on first use (key \(peer.fingerprint), code \(peer.pairingCode))")
             return
@@ -2090,12 +2027,16 @@ final class HostController: @unchecked Sendable {
         Log.info("refresh: iPad up to \(hello.maxRefreshHz) Hz, \(options.fpsOverride != nil ? "fixed" : refreshFollowsIPad ? "following the iPad" : "60 Hz chosen") -> \(fps) Hz")
         var config = try pipeline.display.create(for: hello, refreshHz: Double(fps), wideColor: displayP3,
                                                  space: Self.rememberedSpace(for: sessionDeviceSerial) ?? options.space,
-                                                 serialNumber: Self.displaySerial(for: sessionDeviceSerial))
+                                                 serialNumber: Self.displaySerial(for: sessionDeviceSerial),
+                                                 refreshDeadline: (options.refreshDeadlineMs ?? 0) / 1000.0)
         guard let displayID = pipeline.display.displayID else {
             pipeline.display.destroy()
             throw SessionError.incompatible("display vanished")
         }
         currentDisplay.withLock { $0 = displayID }
+        // Reclaim HID tap head whenever an iPad display comes online so utilities launched
+        // after WiredDisplay (BetterDisplay, MonitorControl) don't dim the virtual display.
+        BrightnessKeys.shared.reclaimHead()
         // Follow mirroring (user decision): if macOS or another tool put our
         // display in a mirror set, ScreenCaptureKit does not offer it; capture
         // the set's primary display instead, which is exactly what is shown.
@@ -2118,6 +2059,7 @@ final class HostController: @unchecked Sendable {
                 $0.isExtendedDisplay = true
                 $0.displayPosition = pos
             }
+            if Self.bothSpeakersFollowDisplay { updateBothSpeakers() }
         } else {
             sessionStatus.withLock {
                 $0.isExtendedDisplay = false
@@ -2168,7 +2110,7 @@ final class HostController: @unchecked Sendable {
             $0.streamingSince = Date()
         }
         if let matchedSpace,
-           matchedSpace.wireID <= 2 || peerCapabilitiesLock.withLock({ $0.contains(.displaySpaceLarger) }) {
+           matchedSpace.wireID <= 2 || (matchedSpace.wireID == 3 && peerCapabilitiesLock.withLock({ $0.contains(.displaySpaceLarger) })) {
             send(.displaySpace(matchedSpace.wireID), on: socket)
         }
         if let preset = qualityPreset, let idx = QualityPreset.allCases.firstIndex(of: preset) {
@@ -2232,13 +2174,23 @@ final class HostController: @unchecked Sendable {
         }
         // Diagnostics for stutter: capture cadence vs encoded output.
         let captureMeter = FrameRateMeter(), encodeMeter = FrameRateMeter()
+        // Frames from this session only, and only ones the transport accepted (CR-015).
+        let firstFrameGeneration = firstFrameSentLock.withLock { $0.generation }
         let onUnit: @Sendable (SampleBuffers.EncodedFrame, UInt64) -> Void = { [weak self, weak socket] unit, sent in
             guard let self, let socket else { return }
             if let report = encodeMeter.tick(bytes: unit.annexB.count) { Log.info("video encoded: \(report)") }
-            if socket.sendVideo(unit.annexB, isKeyframe: unit.isKeyframe, timestampNanos: sent) == .needKeyframe {
+            let sendResult = socket.sendVideo(unit.annexB, isKeyframe: unit.isKeyframe, timestampNanos: sent)
+            if FrameSampling.traceEnabled {
+                Log.info("frame trace socket \(sent) \(sendResult) queued=\(socket.queuedVideoFrames) dropped=\(socket.droppedVideoFrames)")
+            }
+            if sendResult == .needKeyframe {
                 self.queue.async {
                     self.encoder?.requestKeyframe()
                     self.encoder?.requestDropReplay()
+                }
+            } else {
+                self.firstFrameSentLock.withLock {
+                    $0.frameSent(generation: firstFrameGeneration, accepted: sendResult == .queued)
                 }
             }
         }
@@ -2251,13 +2203,25 @@ final class HostController: @unchecked Sendable {
                 proBitrate: proBitrate)
             : options.bitrateMbps
         let initialBitrate = queue.sync { self.abrController?.currentMbps } ?? defaultBitrate
-        let encodeSize = Self.encodeSize(for: pipeline)
+        let baseEncodeSize = Self.encodeSize(for: pipeline)
+        let congestionScaled = socket.transportKind == .wifi && pipeline.streamScaleTier.isCongestionScaled
+        let encodeSize: CGSize
+        let effectiveChroma: ChromaMode
+        if congestionScaled {
+            let scaled = pipeline.streamScaleTier.scaledSize(for: UInt32(baseEncodeSize.width),
+                                                             height: UInt32(baseEncodeSize.height))
+            encodeSize = CGSize(width: Double(scaled.width), height: Double(scaled.height))
+            effectiveChroma = .c420
+        } else {
+            encodeSize = baseEncodeSize
+            effectiveChroma = current.chroma
+        }
         let encodeW = Int(encodeSize.width), encodeH = Int(encodeSize.height)
         let encoder: VideoEncoder
         do {
             encoder = try VideoEncoder(codec: codec, width: encodeW, height: encodeH,
                                        fps: fps, bitrateMbps: initialBitrate,
-                                       displayP3: displayP3, chroma: current.chroma,
+                                       displayP3: displayP3, chroma: effectiveChroma,
                                        tenBit: current.tenBit, cursorInVideo: !localCursor,
                                        wifi: socket.transportKind == .wifi, onUnit: onUnit)
         } catch where codec == .hevc {
@@ -2265,7 +2229,7 @@ final class HostController: @unchecked Sendable {
             codec = .h264
             encoder = try VideoEncoder(codec: codec, width: encodeW, height: encodeH,
                                        fps: fps, bitrateMbps: initialBitrate,
-                                       displayP3: displayP3, chroma: current.chroma,
+                                       displayP3: displayP3, chroma: effectiveChroma,
                                        tenBit: current.tenBit, cursorInVideo: !localCursor,
                                        wifi: socket.transportKind == .wifi, onUnit: onUnit)
         }
@@ -2281,10 +2245,16 @@ final class HostController: @unchecked Sendable {
         }
         // Config before the first frame can be captured (D-042): the iPad
         // needs it to place the video, and frames must not overtake it.
+        if socket.transportKind == .wifi {
+            send(.streamScale(percent: pipeline.streamScaleTier.rawValue), on: socket)
+        }
         send(.streamConfig(pipeline.streamedConfig), on: socket)
-        let captureSize = Self.captureSize(for: pipeline, wantsBGRA: encoder.wantsBGRA)
+        let captureBGRA = congestionScaled ? false : encoder.wantsBGRA
+        let captureSize = congestionScaled ? encodeSize : Self.captureSize(for: pipeline, wantsBGRA: encoder.wantsBGRA)
         pipeline.captureSize = captureSize
-        if Int(captureSize.width) != encodeW || Int(captureSize.height) != encodeH {
+        if congestionScaled {
+            Log.info("Wi-Fi adaptive stream scale \(pipeline.streamScaleTier.rawValue)%: capture & encode \(encodeW)x\(encodeH) NV12 direct (desktop \(config.pointWidth)x\(config.pointHeight) pt unchanged)")
+        } else if Int(captureSize.width) != encodeW || Int(captureSize.height) != encodeH {
             Log.info("capture \(Int(captureSize.width))x\(Int(captureSize.height)) (HiDPI framebuffer) -> " +
                      "encode \(encodeW)x\(encodeH) with the area-filter downscale")
         } else if encodeW != Int(config.pixelWidth) || encodeH != Int(config.pixelHeight) {
@@ -2293,7 +2263,7 @@ final class HostController: @unchecked Sendable {
         }
         try pipeline.capture.start(displayID: pipeline.captureID, pixelWidth: Int(captureSize.width),
                                    pixelHeight: Int(captureSize.height), fps: fps, displayP3: displayP3,
-                                   bgra: encoder.wantsBGRA, showsCursor: !localCursor,
+                                   bgra: captureBGRA, showsCursor: !localCursor,
                                    onFrame: { buffer, time, dirty, deliveredAt in
                                        if let report = captureMeter.tick() { Log.info("video captured: \(report)") }
                                        encoder.encode(buffer, presentationTime: time, dirtyFraction: dirty, captureTime: deliveredAt)
@@ -2327,10 +2297,15 @@ final class HostController: @unchecked Sendable {
         // Keep Extended Display / Position state fresh when external monitors are plugged or rearranged.
         let extended = pipeline.captureID == pipeline.display.displayID && pipeline.display.isExtendedDisplay
         let pos = extended ? pipeline.display.currentPosition() : nil
-        sessionStatus.withLock {
+        let posChanged: Bool = sessionStatus.withLock {
             if $0.isExtendedDisplay != extended { $0.isExtendedDisplay = extended }
-            if $0.displayPosition != pos { $0.displayPosition = pos }
+            if $0.displayPosition != pos {
+                $0.displayPosition = pos
+                return true
+            }
+            return false
         }
+        if posChanged && Self.bothSpeakersFollowDisplay { updateBothSpeakers() }
         let bounds = CGDisplayBounds(pipeline.captureID)
         let width = UInt32(bounds.width.rounded()), height = UInt32(bounds.height.rounded())
         let sizeChanged = width > 0 && height > 0 &&
@@ -2359,7 +2334,7 @@ final class HostController: @unchecked Sendable {
             send(.streamConfig(pipeline.streamedConfig), on: socket)
         }
         if let space,
-           space.wireID <= 2 || peerCapabilitiesLock.withLock({ $0.contains(.displaySpaceLarger) }) {
+           space.wireID <= 2 || (space.wireID == 3 && peerCapabilitiesLock.withLock({ $0.contains(.displaySpaceLarger) })) {
             send(.displaySpace(space.wireID), on: socket)
         }
         // A new "looks like" mode has a new framebuffer size: recapture/re-encode
@@ -2377,15 +2352,24 @@ final class HostController: @unchecked Sendable {
     /// encode). Otherwise, or when the aspect differs (mirroring another display),
     /// or `--own-downscale off`, the panel size.
     private static func captureSize(for pipeline: VideoPipeline, wantsBGRA: Bool) -> CGSize {
-        let panel = CGSize(width: Int(pipeline.config.pixelWidth), height: Int(pipeline.config.pixelHeight))
+        let panel = encodePanelSize(for: pipeline)
         let framebuffer = CGDisplayCopyDisplayMode(pipeline.captureID).map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
         return CaptureSizing.size(panel: panel, framebuffer: framebuffer, ownDownscale: VideoEncoder.ownDownscale, wantsBGRA: wantsBGRA)
     }
 
     /// What to encode: native HiDPI framebuffer 1:1 for `Larger` (framebuffer < panel)
     /// so macOS text is never pre-blurred before HEVC; panel size otherwise.
+    private static func encodePanelSize(for pipeline: VideoPipeline) -> CGSize {
+        let config = pipeline.config
+        let backing = CGSize(width: Int(config.pixelWidth), height: Int(config.pixelHeight))
+        guard VideoEncoder.ownDownscale, !pipeline.isCustomViewport, pipeline.socket?.transportKind == .usb,
+              pipeline.captureID == pipeline.display.displayID else { return backing }
+        return DisplaySpace.physicalPanelSize(panelWidth: config.pixelWidth, panelHeight: config.pixelHeight,
+                                              hiDPI: (pipeline.hello?.scale ?? 1) >= 2) ?? backing
+    }
+
     private static func encodeSize(for pipeline: VideoPipeline) -> CGSize {
-        let panel = CGSize(width: Int(pipeline.config.pixelWidth), height: Int(pipeline.config.pixelHeight))
+        let panel = encodePanelSize(for: pipeline)
         let framebuffer = CGDisplayCopyDisplayMode(pipeline.captureID).map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
         return CaptureSizing.encodeSize(panel: panel, framebuffer: framebuffer, ownDownscale: VideoEncoder.ownDownscale)
     }
@@ -2424,12 +2408,23 @@ final class HostController: @unchecked Sendable {
                     $0.isExtendedDisplay = true
                     $0.displayPosition = position
                 }
+                if Self.bothSpeakersFollowDisplay { updateBothSpeakers() }
             }
         }
     }
 
     /// Sends a local Mac file to the connected iPad over the encrypted control stream in 48 KB chunks.
-    func sendFile(url: URL) {
+    func reportFileNotSent(_ message: String) {
+        sessionStatus.withLock {
+            $0.fileTransferStatus = message
+            $0.fileTransferProgress = nil
+        }
+        onFileTransferEvent?("Not Sent", message, nil, nil)
+    }
+
+    /// - Parameter recipient: the iPad connected when the picker opened; nothing is
+    ///   sent if another iPad (or none) is connected when the transfer starts (CR-057).
+    func sendFile(url: URL, recipient: RecipientBinding) {
         let filename = FileTransferSupport.sanitizeFilename(url.lastPathComponent)
         fileTransferQueue.async { [self] in
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -2464,9 +2459,18 @@ final class HostController: @unchecked Sendable {
                 defer { nextTransferID &+= 1; if nextTransferID == 0 { nextTransferID = 1 } }
                 return nextTransferID
             }
+            var recipientChanged = false
             let activeSocket: (any FramedTransport)? = queue.sync {
                 guard trusted, let socket, !socket.isClosed else { return nil }
+                guard recipient.allows(current: activePeerFingerprint) else {
+                    recipientChanged = true
+                    return nil
+                }
                 return socket
+            }
+            if recipientChanged {
+                Log.info("file transfer: iPad changed while picking \(filename); not sent")
+                return reportFileNotSent(RecipientBinding.changedMessage)
             }
             guard let activeSocket else {
                 sessionStatus.withLock {
@@ -2669,18 +2673,19 @@ final class HostController: @unchecked Sendable {
 
     /// Rotates the virtual display in place when supported (preserving window placement),
     /// falling back to a full display rebuild if macOS rejects the mode update. On `videoQueue`.
-    private func rotateVideo(hello: Hello) throws {
+    private func rotateVideo(hello: Hello, customViewport: Bool = false) throws {
         guard let pipeline = video, let socket = pipeline.socket, !socket.isClosed,
               let displayID = pipeline.display.displayID,
               VirtualDisplayController.canChangeSpace(on: displayID) else {
             try restartVideo(hello: hello)
             return
         }
-        let space = Self.rememberedSpace(for: sessionDeviceSerial) ?? options.space
+        let space: DisplaySpace = customViewport ? .native : (Self.rememberedSpace(for: sessionDeviceSerial) ?? options.space)
         let serial = Self.displaySerial(for: sessionDeviceSerial)
         guard var newConfig = pipeline.display.resizeInPlace(for: hello, refreshHz: Double(pipeline.fps),
                                                              wideColor: displayP3, space: space,
-                                                             serialNumber: serial) else {
+                                                             serialNumber: serial,
+                                                             refreshDeadline: (options.refreshDeadlineMs ?? 0) / 1000.0) else {
             try restartVideo(hello: hello)
             return
         }
@@ -2698,9 +2703,10 @@ final class HostController: @unchecked Sendable {
         }
         pipeline.config = newConfig
         pipeline.hello = hello
+        pipeline.isCustomViewport = customViewport
         try startEncoding(pipeline)
         let streamed = pipeline.config
-        let matchedSpace = Self.displaySpace(for: streamed, hiDPI: hello.scale >= 2)
+        let matchedSpace = customViewport ? nil : Self.displaySpace(for: streamed, hiDPI: hello.scale >= 2)
         sessionStatus.withLock {
             $0.pixelSize = "\(streamed.pixelWidth) × \(streamed.pixelHeight)"
             $0.pointSize = "\(streamed.pointWidth) × \(streamed.pointHeight)"
@@ -2712,8 +2718,80 @@ final class HostController: @unchecked Sendable {
         onState(streaming)
     }
 
+    /// Drains coalesced Layer 1 `.viewportSize` updates on `videoQueue`.
+    private func drainPendingViewportResizes(socket: any FramedTransport) {
+        while true {
+            let next = pendingViewportLock.withLock { req -> ViewportRequest? in
+                let value = req
+                req = nil
+                return value
+            }
+            guard let req = next else {
+                viewportDrainScheduled.withLock { $0 = false }
+                // Re-check in case a request landed right before clearing the flag.
+                if pendingViewportLock.withLock({ $0 != nil }) {
+                    let acquired = viewportDrainScheduled.withLock { scheduled -> Bool in
+                        if scheduled { return false }
+                        scheduled = true
+                        return true
+                    }
+                    if acquired { continue }
+                }
+                return
+            }
+            guard let pipeline = video, let activeSocket = pipeline.socket, activeSocket === socket,
+                  !activeSocket.isClosed, var hello = pipeline.hello else { continue }
+
+            if pipeline.nativePanelSize == nil {
+                pipeline.nativePanelSize = (hello.pixelWidth, hello.pixelHeight)
+            }
+            if req.isFullscreen {
+                pipeline.nativePanelSize = (req.pixelWidth, req.pixelHeight)
+            }
+
+            let curPx = (pipeline.config.pixelWidth, pipeline.config.pixelHeight)
+            let decision = ViewportPolicy.resolve(
+                request: req,
+                autoFitEnabled: true,
+                currentlyCustomViewport: pipeline.isCustomViewport,
+                currentPixelSize: curPx
+            )
+            do {
+                switch decision {
+                case .unchanged:
+                    // Handle fullscreen orientation change if fullscreen pixel dimensions changed.
+                    if req.isFullscreen, (req.pixelWidth != curPx.0 || req.pixelHeight != curPx.1) {
+                        hello.pixelWidth = req.pixelWidth
+                        hello.pixelHeight = req.pixelHeight
+                        hello.scale = req.scale
+                        Log.info("iPad fullscreen viewport changed: \(req.pixelWidth)x\(req.pixelHeight)@\(req.scale)x")
+                        try rotateVideo(hello: hello, customViewport: false)
+                    }
+                case .restoreFullscreenSpace:
+                    let native = pipeline.nativePanelSize ?? (req.pixelWidth, req.pixelHeight)
+                    hello.pixelWidth = native.width
+                    hello.pixelHeight = native.height
+                    hello.scale = req.scale
+                    Log.info("iPad returned to fullscreen: restoring \(native.width)x\(native.height)@\(req.scale)x")
+                    try rotateVideo(hello: hello, customViewport: false)
+                case .resize(let targetW, let targetH, let hiDPI):
+                    hello.pixelWidth = targetW
+                    hello.pixelHeight = targetH
+                    hello.scale = hiDPI ? max(req.scale, 2) : 1
+                    Log.info("iPad multi-window viewport: \(req.pixelWidth)x\(req.pixelHeight) -> virtual display \(targetW)x\(targetH) (\(hiDPI ? "2x HiDPI" : "1x"))")
+                    try rotateVideo(hello: hello, customViewport: true)
+                }
+            } catch {
+                Log.warn("viewport resize failed: \(error)")
+                queue.async { socket.close("viewport resize failed: \(error)") }
+                return
+            }
+        }
+    }
+
     /// Releases input first, then capture, encoder and display. Idempotent.
     private func stopVideo() {
+        firstFrameSentLock.withLock { $0.reset() }
         awaitingScreenRecording = nil
         guard let pipeline = video else { return }
         video = nil
@@ -2782,8 +2860,21 @@ final class HostController: @unchecked Sendable {
         }
         var fps = 60
         var hello: Hello?
+        /// Fullscreen native panel dimensions (landscape or portrait), preserved while in
+        /// multi-window custom viewport mode so returning to fullscreen restores DisplaySpace.
+        var nativePanelSize: (width: UInt32, height: UInt32)?
+        var isCustomViewport = false
+        var streamScaleTier: StreamScaleTier = .native
         weak var socket: (any FramedTransport)?
     }
+
+    /// Layer 2 Wi-Fi congestion stream scale policy (accessed on `queue`; bypassed on USB-C).
+    private var streamScalePolicy = StreamScalePolicy()
+
+    /// Latest-wins coalescing for Layer 1 `.viewportSize` messages so rapid window resizes
+    /// never queue back-to-back display rebuilds on `videoQueue`.
+    private let pendingViewportLock = OSAllocatedUnfairLock<ViewportRequest?>(initialState: nil)
+    private let viewportDrainScheduled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     // MARK: frames (on `queue`)
 
@@ -2866,12 +2957,35 @@ final class HostController: @unchecked Sendable {
             if var abr = abrController {
                 // The raw sample: the controller keeps its own baseline and
                 // ignores lone radio spikes (P1-154).
+                let now = ProcessInfo.processInfo.systemUptime
                 if let nextMbps = abr.observe(rttMs: rtt, droppedFrames: deltaDrops, skippedFrames: skipped,
                                               queueDepth: socket.queuedVideoFrames,
-                                              now: ProcessInfo.processInfo.systemUptime) {
+                                              now: now) {
                     encoder?.updateBitrate(nextMbps)
                 }
                 abrController = abr
+                // Layer 2 Adaptive Stream Resolution: Wi-Fi ONLY (hard USB-C bypass).
+                if socket.transportKind == .wifi,
+                   let nextTier = streamScalePolicy.observe(
+                    isUSB: false,
+                    currentMbps: abr.currentMbps,
+                    minMbps: abr.config.minMbps,
+                    droppedFrames: deltaDrops,
+                    skippedFrames: skipped,
+                    queueDepth: socket.queuedVideoFrames,
+                    queuingDelayMs: abr.lastQueuingDelayMs,
+                    targetDelayMs: abr.config.targetDelayMs,
+                    now: now
+                   ) {
+                    Log.info("Wi-Fi congestion scale tier -> \(nextTier.rawValue)%")
+                    videoQueue.async { [self] in
+                        guard let pipeline = self.video, pipeline.socket === socket, !socket.isClosed else { return }
+                        pipeline.streamScaleTier = nextTier
+                        do { try self.restartEncoding() } catch {
+                            Log.warn("adaptive stream scale switch failed: \(error)")
+                        }
+                    }
+                }
             }
             let snapBitrate: Int = sessionStatus.withLock {
                 $0.rttMs = ewma
@@ -2907,6 +3021,7 @@ final class HostController: @unchecked Sendable {
                                 rtt, ewma, socket.droppedVideoFrames, skippedForBacklog))
             }
         case .bye(let reason):
+            lastClientByeReason.withLock { $0 = reason }
             socket.close("client said bye: \(reason)")
         case .cursor, .cursorImage:
             socket.close("protocol error: unexpected \(message) from client")
@@ -2976,8 +3091,20 @@ final class HostController: @unchecked Sendable {
             onQualityChanged?(preset)
         case .proBitrate(let enabled, _):
             setProBitrate(enabled)
-        case .liveStats, .controlsButtonHidden:
+        case .liveStats, .controlsButtonHidden, .streamScale:
             break
+        case .viewportSize(let width, let height, let scale, let isFullscreen):
+            let request = ViewportRequest(pixelWidth: width, pixelHeight: height, scale: scale, isFullscreen: isFullscreen)
+            pendingViewportLock.withLock { $0 = request }
+            let shouldSchedule = viewportDrainScheduled.withLock { scheduled -> Bool in
+                if scheduled { return false }
+                scheduled = true
+                return true
+            }
+            guard shouldSchedule else { return }
+            videoQueue.async { [self] in
+                self.drainPendingViewportResizes(socket: socket)
+            }
         case .volume(let level, let muted):
             let defaultOut = AudioDevices.defaultDevice(input: false)
             AudioDevices.setOutputVolume(defaultOut, level)
@@ -3010,10 +3137,40 @@ final class HostController: @unchecked Sendable {
             }
             sem?.signal()
         case .biometricPublicKey(let key):
-            biometricKeyLock.withLock { $0 = key }
-            PamBridgeServer.recordBiometricPublicKey(key)
-            Log.info("pam: received iPad biometric public key (fingerprint \(SecureChannel.fingerprint(key)))")
-            onBiometricKeyChanged?()
+            // CL-010 (owner P-058): the key is pinned with this iPad's identity the
+            // first time; a different key is used only after the user approves.
+            guard let peer = activePeerFingerprint else { return }
+            let keyFingerprint = SecureChannel.fingerprint(key)
+            switch BiometricKeyPin.evaluate(pinned: trust.pinnedBiometricKey(fingerprint: peer), offered: key) {
+            case .pinFirst:
+                guard trust.pinBiometricKey(key, fingerprint: peer) else {
+                    Log.warn("pam: could not pin the iPad biometric key; not using it")
+                    return
+                }
+                Log.info("pam: pinned iPad biometric public key (fingerprint \(keyFingerprint))")
+                acceptBiometricKey(key)
+            case .matches:
+                Log.info("pam: received iPad biometric public key (fingerprint \(keyFingerprint), pinned)")
+                acceptBiometricKey(key)
+            case .changed:
+                Log.warn("pam: iPad sent a different biometric key (fingerprint \(keyFingerprint)); asking the user")
+                biometricKeyLock.withLock { $0 = nil }
+                onBiometricKeyChanged?()
+                let name = trust.peer(fingerprint: peer)?.name ?? "iPad"
+                onBiometricKeyChangeNeedsApproval?(name, String(keyFingerprint.prefix(16))) { [weak self] approved in
+                    guard let self else { return }
+                    self.queue.async {
+                        // Only for the same iPad session that sent the key.
+                        guard approved, self.activePeerFingerprint == peer else {
+                            Log.info("pam: changed iPad biometric key not approved; Face ID approvals stay off for this iPad")
+                            return
+                        }
+                        guard self.trust.pinBiometricKey(key, fingerprint: peer) else { return }
+                        Log.info("pam: user approved the changed iPad biometric key (fingerprint \(keyFingerprint))")
+                        self.acceptBiometricKey(key)
+                    }
+                }
+            }
         case .authChallenge:
             socket.close("protocol error: unexpected authChallenge from client")
         case .cameraState(let enabled, let centerStage):
@@ -3036,6 +3193,8 @@ final class HostController: @unchecked Sendable {
             break
         case .hostNotice:
             socket.close("protocol error: unexpected hostNotice from client")
+        case .clipboardState:
+            socket.close("protocol error: unexpected clipboardState from client")
         case .clipboardText(let text):
             guard peerHello?.codecs.contains(.clipboardSync) == true else { return }
             onClipboardTextReceived?(text)
@@ -3138,6 +3297,17 @@ final class HostController: @unchecked Sendable {
                 }
                 onFileTransferEvent?(cancelled ? "Transfer Cancelled" : "Transfer Incomplete", current.filename, nil, nil)
             } else {
+                // Mark it as downloaded, as Safari and AirDrop do, so Gatekeeper
+                // checks an app or script from the iPad before it first runs (CL-003).
+                var quarantine = URLResourceValues()
+                quarantine.quarantineProperties = [
+                    kLSQuarantineAgentNameKey as String: "WiredDisplay",
+                    kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+                ]
+                var marked = current.destination
+                do { try marked.setResourceValues(quarantine) } catch {
+                    Log.warn("file transfer: could not mark \(current.filename) as downloaded: \(error.localizedDescription)")
+                }
                 sessionStatus.withLock {
                     $0.fileTransferStatus = "Saved \(current.filename)"
                     $0.fileTransferProgress = nil

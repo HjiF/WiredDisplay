@@ -301,6 +301,7 @@ final class UpdateChecker: NSObject {
         case notarizationFailed(String)
         case downgradeBlocked(staged: String, installed: String)
         case swapFailed(String)
+        case notReleaseBuild
 
         var description: String {
             switch self {
@@ -313,6 +314,8 @@ final class UpdateChecker: NSObject {
             case .notarizationFailed(let s): return "macOS could not verify the update: \(s)"
             case .downgradeBlocked(let s, let i): return "Update version \(s) is not newer than installed \(i)."
             case .swapFailed(let s): return "Could not replace app bundle: \(s)"
+            case .notReleaseBuild:
+                return "This copy of WiredDisplay was not built for release, so it cannot install updates itself. Download the update from GitHub."
             }
         }
     }
@@ -382,8 +385,17 @@ final class UpdateChecker: NSObject {
         let currentTeam = UpdateCheck.parseTeamIdentifier(fromCodesignOutput: currentInfo.stderr)
         let stagedTeam = UpdateCheck.parseTeamIdentifier(fromCodesignOutput: stagedInfo.stderr)
 
+        // CL-014 (owner P-058): the team is pinned at build time; a build without
+        // one never installs updates, whatever the running app's signature says.
+        guard let pinnedTeam = UpdateCheck.pinnedUpdateTeam(
+            Bundle.main.object(forInfoDictionaryKey: "WDUpdateTeamID") as? String) else {
+            throw InstallError.notReleaseBuild
+        }
         guard let stagedTeam else {
-            throw InstallError.teamIDMismatch(expected: currentTeam ?? "Developer ID", actual: "unsigned/ad-hoc")
+            throw InstallError.teamIDMismatch(expected: pinnedTeam, actual: "unsigned/ad-hoc")
+        }
+        guard UpdateCheck.updateTeamAllowed(staged: stagedTeam, pinned: pinnedTeam) else {
+            throw InstallError.teamIDMismatch(expected: pinnedTeam, actual: stagedTeam)
         }
         if let currentTeam, stagedTeam != currentTeam {
             throw InstallError.teamIDMismatch(expected: currentTeam, actual: stagedTeam)

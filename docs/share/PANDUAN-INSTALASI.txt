@@ -43,8 +43,8 @@ and configure it later in Settings… (menu bar › Settings…).
 1. Plug your iPad into your Mac with a USB-C data cable and open WiredDisplay
    on the iPad.
 2. When the iPad shows a 6-digit code, tap Pair. The Mac accepts your first
-   iPad without asking. If you add another iPad later, the Mac asks too:
-   check that both show the same code. All traffic (both USB-C and Wi-Fi) is end-to-end encrypted
+   iPad without asking. If you add another iPad later, or pair again after
+   forgetting one, the Mac asks too: check that both show the same code. All traffic (both USB-C and Wi-Fi) is end-to-end encrypted
    with AES-256-GCM.
 3. Grant Screen Recording permission on your Mac (required to stream the
    display). Grant Accessibility if you want touch, Apple Pencil, or keyboard
@@ -62,7 +62,9 @@ and configure it later in Settings… (menu bar › Settings…).
 - Camera (Settings › Camera): Click "Install Camera Extension" and enable
   WiredDisplay in System Settings › General › Login Items & Extensions › Camera
   Extensions. Select "WiredDisplay Camera" in Zoom, Google Meet, or FaceTime
-  (no third-party software required).
+  (no third-party software required). The iPad camera and microphone work
+  only for the Mac you turned them on for, and stop when WiredDisplay leaves
+  the iPad screen; turn them on again when you come back.
 - Touch ID & Face ID (Settings › Biometrics & Security): On the iPad, open
   Controls › More › Enroll Touch ID / Face ID Key, then click "Install…" on
   the Mac to approve sudo, Lock Screen, and admin dialogs from your iPad.
@@ -116,8 +118,8 @@ diatur kapan saja lewat Settings… (menu bar › Settings…).
 1. Colokkan iPad ke Mac dengan kabel USB-C data, lalu buka app WiredDisplay di
    iPad.
 2. Saat iPad menampilkan kode 6 digit, ketuk Pair. Mac menerima iPad pertamamu
-   tanpa bertanya. Kalau nanti kamu menambah iPad lain, Mac juga akan bertanya:
-   pastikan kode di keduanya sama. Seluruh koneksi (baik USB-C maupun Wi-Fi) terenkripsi penuh
+   tanpa bertanya. Kalau nanti kamu menambah iPad lain, atau memasangkan lagi
+   setelah melupakan iPad, Mac juga akan bertanya: pastikan kode di keduanya sama. Seluruh koneksi (baik USB-C maupun Wi-Fi) terenkripsi penuh
    dengan AES-256-GCM.
 3. Izinkan Screen Recording di Mac (wajib untuk menampilkan layar ke iPad).
    Izinkan Accessibility jika ingin memakai sentuhan, Apple Pencil, dan
@@ -135,7 +137,9 @@ diatur kapan saja lewat Settings… (menu bar › Settings…).
 - Camera (Settings › Camera): Klik "Install Camera Extension" lalu aktifkan
   WiredDisplay di System Settings › General › Login Items & Extensions › Camera
   Extensions. Pilih "WiredDisplay Camera" di Zoom, Google Meet, atau FaceTime
-  (tanpa aplikasi pihak ketiga).
+  (tanpa aplikasi pihak ketiga). Kamera dan mikrofon iPad hanya bekerja untuk
+  Mac tempat Anda menyalakannya, dan berhenti saat WiredDisplay tidak lagi
+  tampil di layar iPad; nyalakan lagi ketika Anda kembali.
 - Touch ID & Face ID (Settings › Biometrics & Security): Di iPad, buka
   Controls › More › Enroll Touch ID / Face ID Key, lalu klik "Install…" di Mac
   untuk menyetujui sudo, Lock Screen, dan dialog admin langsung dari iPad.

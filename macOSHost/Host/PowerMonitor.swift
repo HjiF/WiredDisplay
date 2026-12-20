@@ -21,10 +21,11 @@ final class PowerMonitor {
         started = true
         // The session can already be locked at launch (login item after a
         // restart with "require password").
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        let lockedNow = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
-        let onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) ?? true
-        update("launch") { $0.locked = lockedNow; $0.sessionActive = onConsole }
+        // No answer from the system yet: drop input until one arrives (CR-019).
+        let snapshot = Self.sessionSnapshot()
+        update(snapshot == nil ? "launch (session unknown)" : "launch") {
+            SessionSnapshot.apply(snapshot, to: &$0, atLaunch: true)
+        }
 
         let workspace = NSWorkspace.shared.notificationCenter
         observe(workspace, NSWorkspace.willSleepNotification) { $0.systemAsleep = true }
@@ -51,22 +52,26 @@ final class PowerMonitor {
 
     private var reconcileTimer: Timer?
 
+    private static func sessionSnapshot() -> SessionSnapshot? {
+        SessionSnapshot(dictionary: CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
     /// The session dictionary is the authority for "locked" and "on console";
-    /// the screensaver runs as its own app.
+    /// the screensaver runs as its own app. When the dictionary is missing,
+    /// the last lock and console state stays (CR-019).
     private func reconcile() {
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        let lockedNow = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
-        let onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) ?? true
+        let snapshot = Self.sessionSnapshot()
         let saverRunning = NSWorkspace.shared.runningApplications
             .contains { $0.bundleIdentifier == "com.apple.ScreenSaver.Engine" }
         let mainDisplayAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
         let state = current.withLock { $0 }
-        guard state.locked != lockedNow || state.sessionActive != onConsole ||
-              state.screensaver != saverRunning || state.displaysAsleep != mainDisplayAsleep,
-              !state.systemAsleep else { return }
+        var target = state
+        SessionSnapshot.apply(snapshot, to: &target, atLaunch: false)
+        target.screensaver = saverRunning
+        target.displaysAsleep = mainDisplayAsleep
+        guard target != state, !state.systemAsleep else { return }
         update("reconcile") {
-            $0.locked = lockedNow
-            $0.sessionActive = onConsole
+            SessionSnapshot.apply(snapshot, to: &$0, atLaunch: false)
             $0.screensaver = saverRunning
             $0.displaysAsleep = mainDisplayAsleep
         }

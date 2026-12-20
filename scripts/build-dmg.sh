@@ -28,7 +28,15 @@ fi
 
 VERSION="$(sed -n 's/.*<key>CFBundleShortVersionString<\/key><string>\(.*\)<\/string>.*/\1/p' scripts/build-host-app.sh)"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/wd-dmg.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+# Eject the volume this script attached (if a step failed while it was mounted), then remove the stage (CR-042).
+ATTACHED_MOUNT=""
+cleanup() {
+  if [[ -n "$ATTACHED_MOUNT" && -d "$ATTACHED_MOUNT" ]]; then
+    diskutil eject "$ATTACHED_MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$ATTACHED_MOUNT" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$STAGE"
+}
+trap cleanup EXIT
 ROOT="$STAGE/WiredDisplay"
 mkdir -p "$ROOT" dist
 
@@ -37,32 +45,30 @@ INSTALL_DIR="$ROOT" ./scripts/build-host-app.sh >/dev/null
 ln -s /Applications "$ROOT/Applications"
 
 if [[ "$IDENTITY" == "-" ]]; then
-    GATEKEEPER_EN="Not notarized: on first launch, approve it in System Settings > Privacy & Security > \"Open Anyway\"."
-    GATEKEEPER_ID="Jika macOS menolak karena ad-hoc signed, klik Done lalu buka: System Settings > Privacy & Security > klik \"Open Anyway\"."
+    GATEKEEPER_EN="Local ad-hoc build: on first launch, approve it in System Settings > Privacy & Security > \"Open Anyway\"."
+    GATEKEEPER_ID="Build lokal (ad-hoc): jika macOS menolak saat pertama dibuka, klik Done lalu buka System Settings > Privacy & Security > klik \"Open Anyway\"."
 elif [[ -n "${NOTARY_PROFILE:-}" ]]; then
-    GATEKEEPER_EN="Signed with Apple Developer ID and notarized."
-    GATEKEEPER_ID="Sudah ditandatangani dengan Apple Developer ID dan dinotarisasi Apple."
+    GATEKEEPER_EN="Signed with Apple Developer ID."
+    GATEKEEPER_ID="Sudah ditandatangani dengan Apple Developer ID."
 else
-    GATEKEEPER_EN="Signed with Apple Developer ID (local build, not notarized)."
-    GATEKEEPER_ID="Ditandatangani dengan Apple Developer ID (build lokal, belum dinotarisasi)."
+    GATEKEEPER_EN="Signed with Apple Developer ID (local build). If macOS blocks first launch, approve it in System Settings > Privacy & Security > \"Open Anyway\"."
+    GATEKEEPER_ID="Ditandatangani dengan Apple Developer ID (build lokal). Jika macOS menolak saat pertama dibuka, buka System Settings > Privacy & Security > klik \"Open Anyway\"."
 fi
 
 DOCS="$ROOT/Extras"
 mkdir -p "$DOCS"
 cat > "$DOCS/README.txt" <<EOF
-WiredDisplay $VERSION - use an iPad or Android device as a display for this Mac
+WiredDisplay $VERSION - use an iPad as a display for this Mac
 
 1. Drag WiredDisplayHost to /Applications and open it.
    (/Applications is required by macOS for the built-in WiredDisplay Camera extension.)
    It lives in the menu bar (screen + USB icon); there is no Dock icon.
    On first launch, its Setup Assistant walks through permissions and optional extras.
 2. Grant Screen Recording (required), and Accessibility if you want touch,
-   stylus, or keyboard input from your iPad or Android device.
+   stylus, or keyboard input from your iPad.
 3. Connect over USB-C or encrypted local Wi-Fi:
    - iPad: plug in USB-C. A new iPad pairs over the cable once; then Auto or
      Wi-Fi in Settings > General works for it.
-   - Android (USB-C AOA, no USB Debugging): plug in USB-C, open Settings >
-     General, and click "Connect".
 4. Optional extras (all managed from Settings...):
    - Settings > Audio: installs "iPad Speaker" and "iPad Microphone".
    - Settings > Camera: installs the native "WiredDisplay Camera" extension (no OBS needed).
@@ -72,7 +78,7 @@ $GATEKEEPER_EN
 EOF
 
 cat > "$DOCS/PANDUAN-INSTALASI.txt" <<EOF
-Panduan Instalasi WiredDisplay $VERSION (Mac + iPad / Android)
+Panduan Instalasi WiredDisplay $VERSION (Mac + iPad)
 ==============================================================
 
 1. Instalasi di Mac (WiredDisplay-$VERSION.dmg)
@@ -102,7 +108,7 @@ A. Lewat Kabel USB-C (Plug-and-Play):
    2. Pada koneksi pertama, cocokkan kode pairing 6 digit lalu tap Pair.
 
 B. Lewat Wi-Fi Lokal Terenkripsi (setelah pernah dipasangkan lewat USB-C):
-   1. Pastikan Mac dan iPad/Android berada di jaringan Wi-Fi yang sama.
+   1. Pastikan Mac dan iPad berada di jaringan Wi-Fi yang sama.
    2. Di Mac, buka Settings > General, pilih Auto atau Wi-Fi.
 EOF
 
@@ -128,6 +134,7 @@ hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$ROOT" -fs HFS+ -format UD
 MOUNT="/Volumes/$VOLNAME"
 [[ -d "$MOUNT" ]] && { echo "error: $MOUNT is already mounted; eject it first" >&2; exit 1; }
 diskutil image attach --mountPoint "$MOUNT" "$RW" >/dev/null
+ATTACHED_MOUNT="$MOUNT"
 SetFile -a C "$MOUNT" 2>/dev/null || true
 osascript <<OSA
 tell application "Finder"
@@ -155,6 +162,7 @@ OSA
 rm -rf "$MOUNT/.fseventsd"
 sync
 diskutil eject "$MOUNT" >/dev/null
+ATTACHED_MOUNT=""
 hdiutil convert -quiet "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG"
 
 [ -n "$IDENTITY" ] && codesign --force "$TS_FLAG" --sign "$IDENTITY" "$DMG"

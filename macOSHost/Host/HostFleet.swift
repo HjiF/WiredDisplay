@@ -1,4 +1,6 @@
+import AppKit
 import ApplicationServices
+import AVFoundation
 import Foundation
 import IOKit.pwr_mgt
 import os
@@ -64,7 +66,21 @@ final class HostFleet: @unchecked Sendable {
     static let pamAllowWiFiKey = "pamAllowWiFi"
     private let pamAllowWiFiLock = OSAllocatedUnfairLock<Bool>(
         initialState: UserDefaults.standard.bool(forKey: HostFleet.pamAllowWiFiKey))
-    var pamAllowWiFi: Bool { pamAllowWiFiLock.withLock { $0 } }
+    /// Wi-Fi approvals need the user's switch and a flag only an administrator
+    /// can create, next to the root-owned Touch ID keys (B05b-08, owner P-058).
+    var pamAllowWiFi: Bool { pamAllowWiFiLock.withLock { $0 } && Self.rootAllowsWiFiApprovals() }
+
+    static let pamKeyFolder = "/Library/Application Support/WiredDisplay/pam_keys"
+    static let pamAllowWiFiFlagPath = pamKeyFolder + "/allow-wifi-approvals"
+
+    static func rootAllowsWiFiApprovals() -> Bool {
+        var file = stat(), folder = stat()
+        guard lstat(pamAllowWiFiFlagPath, &file) == 0, lstat(pamKeyFolder, &folder) == 0,
+              folder.st_mode & S_IFMT == S_IFDIR else { return false }
+        return RootFlagFile.isTrusted(fileOwner: file.st_uid, fileMode: UInt16(file.st_mode & 0o7777),
+                                      fileIsRegular: file.st_mode & S_IFMT == S_IFREG,
+                                      folderOwner: folder.st_uid, folderMode: UInt16(folder.st_mode & 0o7777))
+    }
 
     func setPamAllowWiFi(_ allow: Bool) {
         pamAllowWiFiLock.withLock { $0 = allow }
@@ -72,7 +88,122 @@ final class HostFleet: @unchecked Sendable {
         changed()
     }
 
+    /// User-selected opt-in audio backend preference (defaults to legacy `.hal`).
+    var selectedAudioBackend: AudioDriverBackend {
+        AudioDriverBackend.resolved(from: UserDefaults.standard.string(forKey: AudioDriverBackend.preferenceKey))
+    }
+
+    /// Currently active audio backend in `AudioRouter` and live bridges (`.hal` by default).
+    var activeAudioBackend: AudioDriverBackend {
+        audioRouter.backend
+    }
+
+    /// True if any connected controller currently has active speaker or mic IO running (M2 guard).
+    var isAudioCallOrRecordingActive: Bool {
+        controllers.contains { $0.isAudioCallOrRecordingActive }
+    }
+
+    /// Explicit opt-in backend switch with M1 & M2 guards:
+    /// - Never switches mid-call/recording (`blockedActiveSession`).
+    /// - Never switches to `.driverKit` until `AudioExtensionStatus == .ready`.
+    /// - Never promises instant HAL rollback when HAL is missing (`blockedHALUnavailable`).
+    /// - Keeps Microphone TCC permission status separate.
+    @MainActor
+    @discardableResult
+    func setAudioBackend(_ target: AudioDriverBackend, persist: Bool = true) -> AudioBackendSwitchDecision {
+        let backends = AudioDriverProbe.backendsStatus(
+            selectedBackend: selectedAudioBackend,
+            activeStreamingBackend: isAudioCallOrRecordingActive ? activeAudioBackend : nil
+        )
+        let micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let decision = AudioBackendSwitchPolicy.evaluateSwitch(
+            from: activeAudioBackend,
+            to: target,
+            backends: backends,
+            isCallOrRecordingActive: isAudioCallOrRecordingActive,
+            microphonePermissionGranted: micGranted
+        )
+        switch decision {
+        case .allow(let micNeeded):
+            if persist {
+                UserDefaults.standard.set(target.rawValue, forKey: AudioDriverBackend.preferenceKey)
+            }
+            audioRouter.setBackend(target)
+            for controller in controllers {
+                controller.setAudioBackend(target)
+            }
+            let updated = AudioDriverProbe.backendsStatus(
+                selectedBackend: persist ? target : selectedAudioBackend,
+                activeStreamingBackend: isAudioCallOrRecordingActive ? target : nil
+            )
+            Log.info("audio-backend: switched to \(target.rawValue) (micTCCNeeded=\(micNeeded)); \(updated.diagnosticSummary)")
+            changed()
+        case .alreadyActive:
+            if persist {
+                UserDefaults.standard.set(target.rawValue, forKey: AudioDriverBackend.preferenceKey)
+            }
+        case .blockedActiveSession, .blockedDriverKitNotReady, .blockedHALUnavailable:
+            Log.warn("audio-backend: switch to \(target.rawValue) blocked (\(decision)); \(backends.diagnosticSummary)")
+        }
+        return decision
+    }
+
+    /// Runtime fallback when `.driverKit` disappears mid-session (disabled in Settings,
+    /// deactivated, or Core Audio devices gone): falls back to `.hal` if HAL is loaded,
+    /// or restores physical Mac audio if HAL is unavailable (K-010 M1 & M2).
+    @MainActor
+    func reconcileAudioBackendIfNeeded() {
+        let current = activeAudioBackend
+        guard current == .driverKit else { return }
+        let backends = AudioDriverProbe.backendsStatus(
+            selectedBackend: selectedAudioBackend,
+            activeStreamingBackend: isAudioCallOrRecordingActive ? current : nil
+        )
+        switch AudioBackendSwitchPolicy.reconcileActiveBackend(active: current, backends: backends) {
+        case .keep:
+            return
+        case .fallbackToHAL:
+            Log.warn("audio-backend: DriverKit became unavailable (\(backends.driverKit)); falling back to HAL. \(backends.diagnosticSummary)")
+            audioRouter.setBackend(.hal)
+            for controller in controllers {
+                controller.setAudioBackend(.hal)
+            }
+            changed()
+        case .restorePhysicalDevice:
+            Log.warn("audio-backend: DriverKit became unavailable (\(backends.driverKit)) and HAL is not loaded; restoring physical Mac audio. \(backends.diagnosticSummary)")
+            audioRouter.restoreToPhysicalDevices()
+            changed()
+        }
+    }
+
+    /// Applies the initial opt-in backend preference (or optional CLI override for A/B testing)
+    /// safely at startup without ever auto-activating `.dext` or switching to an unready backend.
+    @MainActor
+    func applyInitialAudioBackend(cliOverride: AudioDriverBackend? = nil) {
+        let preferred = cliOverride ?? selectedAudioBackend
+        guard preferred != .hal || AudioExtensionManager.isBundledInCurrentApp else {
+            return
+        }
+        let backends = AudioDriverProbe.backendsStatus(
+            selectedBackend: preferred,
+            activeStreamingBackend: nil
+        )
+        let effective = AudioBackendSwitchPolicy.effectiveBackend(preferred: preferred, backends: backends)
+        if effective != audioRouter.backend {
+            audioRouter.setBackend(effective)
+        }
+        Log.info("audio-backend: startup preferred=\(preferred.rawValue) effective=\(effective.rawValue); \(backends.diagnosticSummary)")
+    }
+
     func start() {
+        if AudioExtensionManager.isBundledInCurrentApp {
+            audioRouter.onDevicesChanged = { [weak self] in
+                Task { @MainActor in
+                    AudioDriverProbe.invalidate()
+                    self?.reconcileAudioBackendIfNeeded()
+                }
+            }
+        }
         audioRouter.start()
         cameraBridge.onStatusChange = { [weak self] _ in
             self?.changed()
@@ -258,7 +389,7 @@ final class HostFleet: @unchecked Sendable {
         for controller in controllers { controller.stop() }
     }
 
-    /// Every 2 s: add a controller for each new cabled device (Apple usbmuxd or Android ADB),
+    /// Every 2 s: add a controller for each new cabled device (Apple usbmuxd),
     /// and remove idle controllers whose USB device has been absent for at least 10 s.
     private func watchDevices() {
         var lastSeen: [String: TimeInterval] = [:]
@@ -267,18 +398,6 @@ final class HostFleet: @unchecked Sendable {
             var discoveredSerials: [String] = []
             if let devices = try? UsbmuxConnection().listDevices() {
                 discoveredSerials.append(contentsOf: UsbmuxDevice.wiredOnly(devices).map(\.serialNumber))
-            }
-            let aoaDevices = AoaClient.listDevices()
-            let approvedAoa = HostController.aoaApprovedSerials()
-            for dev in aoaDevices where dev.inAccessoryMode || approvedAoa.contains(dev.serial) {
-                discoveredSerials.append(dev.fleetSerial)
-            }
-            if let adbDevices = try? AdbClient.listDevices() {
-                for dev in AdbDevice.wiredOnly(adbDevices) {
-                    if !aoaDevices.contains(where: { $0.inAccessoryMode && $0.serial == dev.serial }) {
-                        discoveredSerials.append(dev.fleetSerial)
-                    }
-                }
             }
             let present = Set(discoveredSerials)
             for serial in present { lastSeen[serial] = now }
@@ -360,6 +479,7 @@ final class HostFleet: @unchecked Sendable {
             guard let self else { return }
             self.updateClipboardPeerCount()
             readyController.sendMacLockState(readyController.isScreenLocked)
+            readyController.sendClipboardState(self.clipboardSync.isEnabled)
             guard let session = self.activeLockscreen.withLock({ $0 }),
                   session.service == "lockscreen" else { return }
             if Self.hasMismatchedBiometricKey(controller: readyController, username: session.username) {
@@ -377,6 +497,21 @@ final class HostFleet: @unchecked Sendable {
         controller.onBiometricKeyChanged = { [weak self] in
             self?.ensureAuthSocketsAlive()
             self?.changed()
+        }
+        controller.onBiometricKeyChangeNeedsApproval = { name, keyFingerprint, decide in
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "\(name) has a new Face ID key"
+                alert.informativeText = "This iPad sent a different Face ID / Touch ID key from the one saved when it was first set up "
+                    + "(new key \(keyFingerprint)). This is expected after erasing the iPad or reinstalling WiredDisplay on it. "
+                    + "If you did neither, choose Don't Use.\n\n"
+                    + "Until you accept, ssh and password autofill approvals from this iPad are off."
+                alert.addButton(withTitle: "Don't Use")
+                alert.addButton(withTitle: "Use New Key")
+                decide(alert.runModal() == .alertSecondButtonReturn)
+            }
         }
         controller.onRemoteUnlockRequested = { [weak self] requester in
             guard let self else { return }
@@ -430,6 +565,12 @@ final class HostFleet: @unchecked Sendable {
             return false
         }
         return Data(bioKey).base64EncodedString() != installedKeyB64
+    }
+
+    /// Shared Clipboard switched on or off: tell every iPad (CL-016).
+    func setClipboardSync(_ enabled: Bool) {
+        clipboardSync.setEnabled(enabled)
+        controllers.forEach { $0.sendClipboardState(enabled) }
     }
 
     private func updateClipboardPeerCount() {
@@ -525,6 +666,19 @@ final class HostFleet: @unchecked Sendable {
         UserDefaults.standard.set(enabled, forKey: HostController.localCursorKey)
         controllers.forEach { $0.setLocalCursor(enabled) }
     }
+    /// Forgets one paired device (or all with nil) and ends its live session (CL-002).
+    func forgetPeers(_ fingerprints: Set<String>?) throws {
+        let trust = controllers.first?.trust ?? TrustStore(keychainService: "dev.wireddisplay.host")
+        if let fingerprints {
+            for fingerprint in fingerprints { try trust.remove(fingerprint: fingerprint) }
+        } else {
+            trust.forgetAllPeers()
+        }
+        trust.requirePairingConfirmation()
+        controllers.forEach { $0.endSession(ifPeerIn: fingerprints) }
+        changed()
+    }
+
     func forgetDecodeLimits() {
         UserDefaults.standard.removeObject(forKey: HostController.decodeLimitsKey)
         controllers.forEach { $0.forgetDecodeLimits() }
@@ -562,7 +716,12 @@ final class HostFleet: @unchecked Sendable {
         controllers.forEach { $0.updateBothSpeakers() }
     }
     func setBothSpeakersPlacement(_ placement: SpeakerPlacement) {
+        UserDefaults.standard.set(false, forKey: HostController.bothSpeakersFollowDisplayKey)
         UserDefaults.standard.set(placement.rawValue, forKey: HostController.bothSpeakersPlacementKey)
+        controllers.forEach { $0.updateBothSpeakers() }
+    }
+    func setBothSpeakersFollowDisplay(_ follow: Bool) {
+        UserDefaults.standard.set(follow, forKey: HostController.bothSpeakersFollowDisplayKey)
         controllers.forEach { $0.updateBothSpeakers() }
     }
     func playStereoTest() {
@@ -579,20 +738,13 @@ final class HostFleet: @unchecked Sendable {
         changed()
     }
 
-    func sendFile(url: URL) {
-        focus?.sendFile(url: url)
-        changed()
-    }
-
-    /// Opt-in or opt-out a specific USB-C Android device for AOA accessory mode.
-    func setAndroidAoaApproved(serial: String, approved: Bool) {
-        HostController.setAoaApproved(serial, approved: approved)
-        if approved {
-            let fleetSerial = "\(AoaClient.serialPrefix)\(serial)"
-            if !controllers.contains(where: { $0.deviceSerial == fleetSerial }) {
-                add(serial: fleetSerial)
-            }
+    /// Sends to the controller chosen when the picker opened (CR-057).
+    func sendFile(url: URL, to controller: HostController, recipient: RecipientBinding) {
+        guard controllers.contains(where: { $0 === controller }) else {
+            controller.reportFileNotSent(RecipientBinding.changedMessage)
+            return changed()
         }
+        controller.sendFile(url: url, recipient: recipient)
         changed()
     }
 }

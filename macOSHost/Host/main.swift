@@ -43,6 +43,7 @@ final class StatusMenu: NSObject {
     private let fileNotifier = FileTransferNotifier()
     private let updates = UpdateChecker(
         installed: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
+    private var audioBackendSwitchNote: String?
 
     func attach(_ fleet: HostFleet) {
         self.fleet = fleet
@@ -56,6 +57,15 @@ final class StatusMenu: NSObject {
                 try? await Task.sleep(for: .seconds(1.5))
                 self?.fleet?.cameraBridge.refreshAvailability {
                     Task { @MainActor in self?.refresh() }
+                }
+            }
+        }
+        if AudioExtensionManager.isBundledInCurrentApp {
+            AudioExtensionManager.shared.onChange = { [weak self] in
+                Task { @MainActor in
+                    AudioDriverProbe.invalidate()
+                    self?.fleet?.reconcileAudioBackendIfNeeded()
+                    self?.refresh()
                 }
             }
         }
@@ -164,6 +174,11 @@ final class StatusMenu: NSObject {
 
     // MARK: self-check (`--self-check-panel <dir>`)
 
+    /// The popover draws one layout; `PanelModel.tab` no longer changes it, so
+    /// the render and check tools capture it once instead of seven identical
+    /// copies labelled as tabs (B05b-02). Settings sections are rendered separately.
+    nonisolated static let renderTabs: [PanelModel.Tab] = [.display]
+
     /// Opens the real popover, captures every tab, then presses a switch and
     /// the brightness slider with real mouse events (Accessibility) and
     /// captures while held, to check the Liquid Glass lens is not clipped and
@@ -200,17 +215,21 @@ final class StatusMenu: NSObject {
 
         if !popover.isShown { togglePanel() }
         await pause(900)
-        for tab in PanelModel.Tab.allCases {
+        for tab in StatusMenu.renderTabs {
             model.tab = tab
             await pause(400)
             await capture("tab-\(tab.rawValue)")
         }
         guard let root = popover.contentViewController?.view else { return }
-        // Switch: the Audio tab's headphone switching (a preference only).
-        model.tab = .audio
-        await pause(400)
-        if let control = find(NSSwitch.self, in: root).first ?? find(NSButton.self, in: root).first(where: { $0.className.contains("Switch") }), let at = point(of: control) {
-            let before = fleet?.audioRouter.isEnabled
+        // Switch: the first switch in the panel. It is put back by reading the
+        // same switch, whichever setting it controls (B05b-02).
+        guard let control = find(NSSwitch.self, in: root).first, let at = point(of: control) else {
+            Log.warn("self-check: FAILED, no switch found in the panel")
+            popover.performClose()
+            return
+        }
+        do {
+            let before = control.state
             mouse(.leftMouseDown, at)
             await pause(350)
             await capture("switch-pressed")
@@ -219,15 +238,14 @@ final class StatusMenu: NSObject {
             await capture("switch-dragged")
             mouse(.leftMouseUp, CGPoint(x: at.x - 8, y: at.y))
             await pause(500)
-            if fleet?.audioRouter.isEnabled != before { // put the setting back
+            if control.state != before { // put the setting back
                 mouse(.leftMouseDown, at)
                 mouse(.leftMouseUp, at)
                 await pause(400)
+                if control.state != before { Log.warn("self-check: FAILED, could not restore the pressed switch") }
             }
         }
         // Slider: press and hold the brightness knob without moving it.
-        model.tab = .display
-        await pause(400)
         if let slider = find(NSSlider.self, in: root).first, let window = slider.window,
            let screen = NSScreen.screens.first, let cell = slider.cell as? NSSliderCell {
             let knob = slider.convert(cell.knobRect(flipped: slider.isFlipped), to: nil)
@@ -269,9 +287,9 @@ final class StatusMenu: NSObject {
             waiting.proBitrate = defaults.bool(forKey: HostController.proBitrateKey)
             waiting.displayP3 = defaults.object(forKey: HostController.displayP3Key) as? Bool ?? false
             waiting.hideIPadControlsButton = HostController.hideIPadControlsButton
-            waiting.clipboardSyncEnabled = fleet?.clipboardSync.isEnabled ?? true
+            waiting.clipboardSyncEnabled = fleet?.clipboardSync.isEnabled ?? ClipboardSyncDefault.newInstall
             waiting.paired = TrustStore(keychainService: "dev.wireddisplay.host").peers
-                .map { .init(name: $0.name, model: $0.model, key: String($0.fingerprint.prefix(8))) }
+                .map { .init(name: $0.name, model: $0.model, key: String($0.fingerprint.prefix(8)), fingerprint: $0.fingerprint) }
             waiting.accessibility = AXIsProcessTrusted()
             waiting.screenRecording = CGPreflightScreenCaptureAccess()
             waiting.openAtLogin = LoginItem.isEnabled
@@ -279,16 +297,21 @@ final class StatusMenu: NSObject {
             waiting.keepDisplayAwake = HostController.keepDisplayAwake
             waiting.keepMacAwake = HostController.keepMacAwake
             waiting.transportMode = opts?.transportMode ?? HostController.savedTransportMode
-            waiting.androidUSBDevices = Self.androidUSBDevicesSnapshot()
+            waiting.autoUpgradeDirectWiFi = HostController.autoUpgradeDirectWiFi
             waiting.autoSwitchAudio = fleet?.audioRouter.isEnabled ?? true
             waiting.autoSwitchMicrophone = fleet?.audioRouter.usesHeadsetMicrophone ?? true
             waiting.bothSpeakers = HostController.bothSpeakers
             waiting.bothSpeakersDelayMs = HostController.bothSpeakersDelayMs
             waiting.bothSpeakersBalance = HostController.bothSpeakersBalance
             waiting.bothSpeakersPlacement = HostController.bothSpeakersPlacement
+            waiting.bothSpeakersFollowDisplay = HostController.bothSpeakersFollowDisplay
             waiting.audioDriver = AudioDriverProbe.current()
             waiting.microphonePermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-            waiting.macOutputIsIPad = (try? AudioDevices.find(.speaker)).map { AudioDevices.defaultDevice(input: false) == $0 } ?? false
+            let activeBackend = fleet?.activeAudioBackend ?? .hal
+            Self.fillAudioDriverKitState(&waiting, activeBackend: activeBackend,
+                                         activeSession: fleet?.isAudioCallOrRecordingActive ?? false,
+                                         switchNote: audioBackendSwitchNote)
+            waiting.macOutputIsIPad = (try? AudioDevices.find(.speaker, backend: activeBackend)).map { AudioDevices.defaultDevice(input: false) == $0 } ?? false
             if let camStatus = fleet?.cameraBridge.status {
                 waiting.cameraAvailability = camStatus.availability
                 waiting.cameraError = camStatus.lastError
@@ -307,7 +330,7 @@ final class StatusMenu: NSObject {
                 sudoConfigActive: health.sudoConfigActive,
                 screensaverRuleActive: health.screensaverRuleActive
             )
-            waiting.pamAllowWiFi = UserDefaults.standard.bool(forKey: HostFleet.pamAllowWiFiKey)
+            waiting.pamAllowWiFi = fleet?.pamAllowWiFi ?? false
             waiting.localAuthAutofillEnabled = fleet?.localAuthAutofill.isEnabled ?? false
             waiting.localAuthAutofillStatus = fleet?.localAuthAutofill.status ?? .disabled
             waiting.localAuthHasPassword = fleet?.localAuthAutofill.hasPassword ?? false
@@ -325,7 +348,8 @@ final class StatusMenu: NSObject {
         snapshot.sshAgentEnabled = fleet?.sshAgent.isEnabled ?? false
         snapshot.sshAgentListening = fleet?.sshAgent.isListening ?? false
         snapshot.sshAgentFingerprint = fleet?.sshAgent.shortFingerprint
-        snapshot.clipboardSyncEnabled = fleet?.clipboardSync.isEnabled ?? true
+        snapshot.clipboardSyncEnabled = fleet?.clipboardSync.isEnabled ?? ClipboardSyncDefault.newInstall
+        snapshot.audioBackendSwitchNote = audioBackendSwitchNote
         snapshot.otherIPads = (fleet?.controllers ?? []).filter { $0 !== controller }.compactMap { $0.status.iPadName }
         fillUpdates(&snapshot)
         model.snapshot = snapshot
@@ -342,27 +366,35 @@ final class StatusMenu: NSObject {
         case .streaming:
             let transport = status.activeTransport.map { " (\($0.rawValue))" } ?? ""
             (s.stateText, s.stateColor) = ("Streaming to \(status.iPadName ?? "iPad")\(transport)", .green)
+            s.diagnosticStateText = "Streaming"
             s.connectionVisual = .connected
         case .paused(let why):
             (s.stateText, s.stateColor) = ("Paused: \(why)", .orange)
+            s.diagnosticStateText = "Paused"
             s.connectionVisual = .disconnected
         case .waitingForDevice:
             (s.stateText, s.stateColor) = ("Waiting for the iPad", .orange)
+            s.diagnosticStateText = "Waiting for the iPad"
             s.connectionVisual = .waiting
         case .connecting:
             (s.stateText, s.stateColor) = ("Connecting…", .orange)
+            s.diagnosticStateText = "Connecting"
             s.connectionVisual = .waiting
         case .pairing(let code):
             (s.stateText, s.stateColor) = ("Pairing: confirm code \(code)", .blue)
+            s.diagnosticStateText = "Pairing"
             s.connectionVisual = .waiting
         case .audioOnly(let device):
             (s.stateText, s.stateColor) = ("Audio only: \(device)", .teal)
+            s.diagnosticStateText = "Audio only"
             s.connectionVisual = .connected
         case .backingOff(let reason):
             (s.stateText, s.stateColor) = ("Retrying: \(reason.prefix(50))", .red)
+            s.diagnosticStateText = "Retrying"
             s.connectionVisual = .disconnected
         case .stopped:
             (s.stateText, s.stateColor) = ("Stopped", .gray)
+            s.diagnosticStateText = "Stopped"
             s.connectionVisual = .disconnected
         }
         if let since = status.streamingSince {
@@ -416,13 +448,18 @@ final class StatusMenu: NSObject {
         s.quality = controller.qualityPreset
         s.qualityLimitedByWiFi = status.activeTransport == .wifi && (s.quality?.chroma ?? .c420) != .c420
         s.inputEnabled = controller.isInputEnabled
+        s.macHotCornersEnabled = HotCornerBridge.isEnabled
         s.accessibility = AXIsProcessTrusted()
         s.screenRecording = CGPreflightScreenCaptureAccess()
         s.speaker = status.speaker
         s.microphone = status.microphone
         s.audioDriver = AudioDriverProbe.current()
         s.microphonePermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        s.macOutputIsIPad = (try? AudioDevices.find(.speaker)).map { AudioDevices.defaultDevice(input: false) == $0 } ?? false
+        let activeBackend = controller.audioRouter.backend
+        Self.fillAudioDriverKitState(&s, activeBackend: activeBackend,
+                                     activeSession: controller.isAudioCallOrRecordingActive,
+                                     switchNote: nil)
+        s.macOutputIsIPad = (try? AudioDevices.find(.speaker, backend: activeBackend)).map { AudioDevices.defaultDevice(input: false) == $0 } ?? false
         let camStatus = controller.cameraBridge.status
         s.cameraEnabled = status.camera
         s.cameraCenterStage = status.cameraCenterStage
@@ -444,8 +481,9 @@ final class StatusMenu: NSObject {
         s.bothSpeakers = HostController.bothSpeakers
         s.bothSpeakersDelayMs = HostController.bothSpeakersDelayMs(isWiFi: status.activeTransport == .wifi)
         s.bothSpeakersBalance = HostController.bothSpeakersBalance
-        s.bothSpeakersPlacement = HostController.bothSpeakersPlacement
-        s.paired = controller.trust.peers.map { .init(name: $0.name, model: $0.model, key: String($0.fingerprint.prefix(8))) }
+        s.bothSpeakersPlacement = controller.effectiveBothSpeakersPlacement
+        s.bothSpeakersFollowDisplay = HostController.bothSpeakersFollowDisplay
+        s.paired = controller.trust.peers.map { .init(name: $0.name, model: $0.model, key: String($0.fingerprint.prefix(8)), fingerprint: $0.fingerprint) }
         if status.iPadName != nil { s.connectionCode = controller.connectionCode.withLock { $0 } }
         let bioKey = controller.biometricPublicKey
         s.touchID = TouchIDSetup(
@@ -456,7 +494,7 @@ final class StatusMenu: NSObject {
             sudoConfigActive: touchIDHealth.sudoConfigActive,
             screensaverRuleActive: touchIDHealth.screensaverRuleActive
         )
-        s.pamAllowWiFi = UserDefaults.standard.bool(forKey: HostFleet.pamAllowWiFiKey)
+        s.pamAllowWiFi = UserDefaults.standard.bool(forKey: HostFleet.pamAllowWiFiKey) && HostFleet.rootAllowsWiFiApprovals()
         if let bioKey {
             s.pamEnrolledKeyFingerprint = String(SecureChannel.fingerprint(bioKey).prefix(16))
         }
@@ -464,7 +502,7 @@ final class StatusMenu: NSObject {
         s.keepDisplayAwake = HostController.keepDisplayAwake
         s.keepMacAwake = HostController.keepMacAwake
         s.transportMode = controller.transportMode
-        s.androidUSBDevices = Self.androidUSBDevicesSnapshot()
+        s.autoUpgradeDirectWiFi = HostController.autoUpgradeDirectWiFi
         s.loginNeedsApproval = LoginItem.needsApproval
         s.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
         return s
@@ -475,18 +513,6 @@ final class StatusMenu: NSObject {
         s.updateCanCheck = updates.canCheck
         s.updateState = updates.state
         s.updateLastCheck = updates.lastCheck
-    }
-
-    private static func androidUSBDevicesSnapshot() -> [PanelSnapshot.AndroidUSBDevice] {
-        let approved = HostController.aoaApprovedSerials()
-        return AoaClient.listDevices().map { dev in
-            PanelSnapshot.AndroidUSBDevice(
-                serial: dev.serial,
-                name: dev.product ?? "Android Device",
-                inAccessoryMode: dev.inAccessoryMode,
-                approved: approved.contains(dev.serial)
-            )
-        }
     }
 
     private func makeActions(_ fleet: HostFleet) -> PanelActions {
@@ -514,7 +540,7 @@ final class StatusMenu: NSObject {
             let snap = self.model.snapshot
             let lines = [
                 "WiredDisplay \(snap.version)",
-                "State: \(snap.stateText)",
+                "State: \(snap.diagnosticStateText)",
                 "Transport: \(snap.transportLabel ?? "n/a")\(snap.transportDetail.map { " (\($0))" } ?? "")",
                 "Display: \(snap.looksLike ?? "n/a") (\(snap.pixels ?? "n/a"))",
                 "Encoding: \(snap.encoding ?? "n/a")",
@@ -548,6 +574,10 @@ final class StatusMenu: NSObject {
             fleet.setInputEnabled(enable)
             self?.refresh()
         }
+        a.setMacHotCorners = { [weak self] enable in
+            HotCornerBridge.setEnabled(enable)
+            self?.refresh()
+        }
         a.setOpenAtLogin = { [weak self] enable in
             LoginItem.set(enable)
             if LoginItem.needsApproval { SMAppService.openSystemSettingsLoginItems() }
@@ -558,7 +588,7 @@ final class StatusMenu: NSObject {
         a.setProBitrate = { fleet.setProBitrate($0) }
         a.setDisplayP3 = { fleet.setDisplayP3($0) }
         a.setHideIPadControlsButton = { [weak self] hidden in
-            UserDefaults.standard.set(hidden, forKey: "wd.hideIPadControlsButton")
+            HostController.hideIPadControlsButton = hidden
             for c in fleet.controllers { c.setHideIPadControlsButton(hidden) }
             self?.refresh()
         }
@@ -568,20 +598,30 @@ final class StatusMenu: NSObject {
             fleet.setTransportMode(mode)
             self?.refresh()
         }
-        a.setAndroidAoaApproved = { [weak self] serial, approved in
-            fleet.setAndroidAoaApproved(serial: serial, approved: approved)
+        a.setAutoUpgradeDirectWiFi = { [weak self] enabled in
+            HostController.autoUpgradeDirectWiFi = enabled
+            if enabled {
+                for c in fleet.controllers { c.resetDirectWiFiCooldown() }
+            }
             self?.refresh()
         }
         a.setLocalCursor = { fleet.setLocalCursor($0) }
         a.setClipboardSync = { [weak self] on in
-            fleet.clipboardSync.setEnabled(on)
+            fleet.setClipboardSync(on)
             self?.refresh()
         }
         a.setAutoSwitchMicrophone = { fleet.audioRouter.usesHeadsetMicrophone = $0 }
         a.setBothSpeakers = { fleet.setBothSpeakers($0) }
         a.setBothSpeakersDelayMs = { fleet.setBothSpeakersDelayMs($0) }
         a.setBothSpeakersBalance = { fleet.setBothSpeakersBalance($0) }
-        a.setBothSpeakersPlacement = { fleet.setBothSpeakersPlacement($0) }
+        a.setBothSpeakersPlacement = { [weak self] placement in
+            fleet.setBothSpeakersPlacement(placement)
+            self?.refresh()
+        }
+        a.setBothSpeakersFollowDisplay = { [weak self] follow in
+            fleet.setBothSpeakersFollowDisplay(follow)
+            self?.refresh()
+        }
         a.playStereoTest = { fleet.playStereoTest() }
         a.allowMicrophone = { [weak self] in
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -594,9 +634,10 @@ final class StatusMenu: NSObject {
             }
         }
         a.switchOutputToIPad = { [weak self] in
-            if let speakerID = try? AudioDevices.find(.speaker) {
+            let activeBackend = fleet.activeAudioBackend
+            if let speakerID = try? AudioDevices.find(.speaker, backend: activeBackend) {
                 _ = AudioDevices.setDefaultDevice(speakerID, input: false)
-                Log.info("audio: user switched default output to iPad Speaker from Audio tab")
+                Log.info("audio: user switched default output to \(activeBackend.displayName(for: .speaker)) from Audio tab")
             }
             self?.refresh()
         }
@@ -620,8 +661,16 @@ final class StatusMenu: NSObject {
         a.openSoundSettings = { Self.open("x-apple.systempreferences:com.apple.Sound-Settings.extension") }
         a.openAccessibility = { Self.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") }
         a.openScreenRecording = { Self.open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
-        a.forgetPaired = { [weak self] in self?.forgetPaired() }
+        a.forgetPaired = { [weak self] in self?.forgetPaired(nil) }
+        a.forgetPeer = { [weak self] fingerprint in self?.forgetPaired(fingerprint) }
         a.setPamAllowWiFi = { [weak self] allow in
+            // B05b-08 (owner P-058): turning it on explains the trade-off and
+            // needs an administrator; turning it off never asks.
+            if allow && !Self.confirmWiFiApprovals() {
+                fleet.setPamAllowWiFi(false)
+                self?.refresh()
+                return
+            }
             fleet.setPamAllowWiFi(allow)
             self?.refresh()
         }
@@ -661,11 +710,135 @@ final class StatusMenu: NSObject {
             self?.installAudioDriverAction()
         }
         a.uninstallAudioDriver = { [weak self] in
+            guard let self else { return }
+            let decision = AudioMigrationGuide.evaluateDirectHALUninstall(
+                isDriverKitBundled: AudioExtensionManager.isBundledInCurrentApp,
+                isCallOrRecordingActive: fleet.isAudioCallOrRecordingActive
+            )
+            switch decision {
+            case .allowDirectUninstall:
+                AudioDriverProbe.invalidate()
+                self.runBundledScript(folder: "Audio", scriptName: "UninstallAudioDriver.command", label: "Audio driver")
+            case .blockedActiveSession:
+                let message = "Pause active audio or calls before removing the Classic audio driver."
+                self.audioBackendSwitchNote = message
+                self.refresh()
+                if !AudioExtensionManager.isBundledInCurrentApp {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "Audio is currently active"
+                    alert.informativeText = message
+                    alert.addButton(withTitle: "OK")
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
+            case .requireGuidedMigration:
+                self.audioBackendSwitchNote = "Use Switch & Remove Classic Driver in Settings > Audio to remove the Classic audio driver safely."
+                self.openSettingsWindow(section: .audio)
+                self.refresh()
+            }
+        }
+        a.uninstallClassicHALConfirmed = { [weak self] guide in
+            guard let self else { return }
+            let driverKitStatus: AudioExtensionStatus = AudioExtensionManager.isBundledInCurrentApp
+                ? AudioExtensionManager.shared.status(devicesLoadedInCoreAudio: AudioDriverProbe.driverKitDevicesLoaded())
+                : .notInstalled
+            let eval = guide.evaluate(
+                halInstalled: AudioDriverProbe.current().status != .notInstalled,
+                driverKitStatus: driverKitStatus,
+                activeBackend: fleet.activeAudioBackend,
+                activeAudioSession: fleet.isAudioCallOrRecordingActive
+            )
+            guard eval.canOfferHALRemoval else {
+                self.audioBackendSwitchNote = eval.halRemovalBlockedReason
+                    ?? "Complete the migration check before removing the Classic audio driver."
+                self.refresh()
+                return
+            }
             AudioDriverProbe.invalidate()
-            self?.runBundledScript(folder: "Audio", scriptName: "UninstallAudioDriver.command", label: "Audio driver")
+            self.runBundledScript(folder: "Audio", scriptName: "UninstallAudioDriver.command", label: "Audio driver")
         }
         a.recheckAudioDriver = { [weak self] in
             AudioDriverProbe.invalidate()
+            self?.refresh()
+        }
+        a.setAudioBackend = { [weak self] target in
+            guard let self else { return }
+            let decision = fleet.setAudioBackend(target, persist: true)
+            switch decision {
+            case .allow(let micNeeded):
+                self.audioBackendSwitchNote = micNeeded
+                    ? "Switched to \(target == .driverKit ? "DriverKit" : "HAL"). Allow Microphone access so Mac audio does not arrive as silence."
+                    : nil
+            case .alreadyActive:
+                self.audioBackendSwitchNote = nil
+            case .blockedActiveSession:
+                self.audioBackendSwitchNote = "Pause active audio or calls before switching the audio backend."
+            case .blockedDriverKitNotReady:
+                self.audioBackendSwitchNote = "Finish enabling DriverKit Audio before switching to it."
+            case .blockedHALUnavailable:
+                self.audioBackendSwitchNote = "Legacy HAL audio is not installed on this Mac. Install HAL or keep using DriverKit."
+            }
+            self.refresh()
+        }
+        a.enableAudioDriverKit = { [weak self] in
+            guard let self, AudioExtensionManager.isBundledInCurrentApp else { return }
+            self.audioBackendSwitchNote = nil
+            AudioExtensionManager.shared.install()
+            self.refresh()
+        }
+        a.disableAudioDriverKit = { [weak self] in
+            guard let self, AudioExtensionManager.isBundledInCurrentApp else { return }
+            let decision = AudioBackendSwitchPolicy.evaluateDriverKitDisable(
+                activeBackend: fleet.activeAudioBackend,
+                halLoaded: AudioDriverProbe.current().loaded,
+                isCallOrRecordingActive: fleet.isAudioCallOrRecordingActive
+            )
+            switch decision {
+            case .blockedActiveSession:
+                self.audioBackendSwitchNote = "Pause active audio or calls before disabling DriverKit Audio."
+                self.refresh()
+                return
+            case .switchToHALThenUninstall:
+                let switchDecision = fleet.setAudioBackend(.hal, persist: true)
+                guard switchDecision.isAllowed || switchDecision == .alreadyActive else {
+                    self.audioBackendSwitchNote = "Could not switch back to HAL audio right now. DriverKit Audio was kept enabled."
+                    self.refresh()
+                    return
+                }
+                self.audioBackendSwitchNote = nil
+                AudioExtensionManager.shared.uninstall()
+                self.refresh()
+            case .requiresConfirmationNoHAL:
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Disable DriverKit Audio without legacy HAL?"
+                alert.informativeText = "Legacy HAL audio is not installed on this Mac. Disabling DriverKit Audio returns sound to your Mac speakers until you re-enable DriverKit Audio or install HAL. WiredDisplay Camera and Touch ID are not affected."
+                alert.addButton(withTitle: "Keep DriverKit (Cancel)")
+                let confirmButton = alert.addButton(withTitle: "Disable DriverKit Audio")
+                confirmButton.hasDestructiveAction = true
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+                UserDefaults.standard.set(AudioDriverBackend.hal.rawValue, forKey: AudioDriverBackend.preferenceKey)
+                fleet.audioRouter.restoreToPhysicalDevices()
+                self.audioBackendSwitchNote = "DriverKit Audio is being disabled. Sound returned to your Mac speakers."
+                AudioExtensionManager.shared.uninstall()
+                self.refresh()
+            case .uninstallDirectly:
+                self.audioBackendSwitchNote = nil
+                AudioExtensionManager.shared.uninstall()
+                self.refresh()
+            }
+        }
+        a.openDriverExtensionsSettings = {
+            Self.open("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        }
+        a.recheckAudioDriverKit = { [weak self] in
+            AudioDriverProbe.invalidate()
+            if AudioExtensionManager.isBundledInCurrentApp {
+                AudioExtensionManager.shared.querySystemStatus()
+            }
+            self?.fleet?.reconcileAudioBackendIfNeeded()
             self?.refresh()
         }
         a.installTouchID = { [weak self] in
@@ -712,11 +885,66 @@ final class StatusMenu: NSObject {
             ]
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
-            try? proc.run()
+            do {
+                try proc.run()
+            } catch {
+                // Keep running: quitting now would leave nothing to reopen the app (CR-058).
+                Log.warn("relaunch: helper did not start (\(error.localizedDescription)); not quitting")
+                let alert = NSAlert()
+                alert.messageText = "WiredDisplay could not restart itself"
+                alert.informativeText = "WiredDisplay is still running. Quit it and open it again from Applications."
+                alert.runModal()
+                return
+            }
             self?.quit()
         }
         a.quit = { [weak self] in self?.quit() }
         return a
+    }
+
+    /// Confirms Wi-Fi approvals and creates the administrator flag (B05b-08).
+    private static func confirmWiFiApprovals() -> Bool {
+        guard FileManager.default.fileExists(atPath: HostFleet.pamKeyFolder) else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Allow approvals over Wi-Fi?"
+        alert.informativeText = "sudo, the Lock Screen and admin dialogs will also accept Face ID / Touch ID from "
+            + "your paired iPad when it is connected over encrypted local Wi-Fi, not only over the USB-C cable. "
+            + "Anyone holding your unlocked iPad on the same network could then approve them.\n\n"
+            + "macOS asks for an administrator password to turn this on."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Allow Over Wi-Fi")
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        if HostFleet.rootAllowsWiFiApprovals() { return true }
+        let path = HostFleet.pamAllowWiFiFlagPath
+        let command = "/usr/bin/touch '\(path)' && /usr/sbin/chown root:wheel '\(path)' && /bin/chmod 644 '\(path)'"
+        let source = "do shell script \"\(command)\" with administrator privileges"
+        var error: NSDictionary?
+        _ = NSAppleScript(source: source)?.executeAndReturnError(&error)
+        if let error {
+            Log.info("touchid: Wi-Fi approvals not turned on (\(error[NSAppleScript.errorNumber] ?? "?"))")
+        }
+        return HostFleet.rootAllowsWiFiApprovals()
+    }
+
+    private static func fillAudioDriverKitState(
+        _ state: inout PanelSnapshot,
+        activeBackend: AudioDriverBackend,
+        activeSession: Bool,
+        switchNote: String?
+    ) {
+        state.audioBackend = activeBackend
+        state.audioExtensionBundled = AudioExtensionManager.isBundledInCurrentApp
+        state.audioExtensionInApplications = AudioExtensionLocationPolicy.isEligible(bundlePath: Bundle.main.bundleURL.path)
+        state.audioExtensionActiveSession = activeSession
+        state.audioBackendSwitchNote = switchNote
+        if AudioExtensionManager.isBundledInCurrentApp {
+            state.audioExtensionStatus = AudioExtensionManager.shared.status(
+                devicesLoadedInCoreAudio: AudioDriverProbe.driverKitDevicesLoaded()
+            )
+        } else {
+            state.audioExtensionStatus = .notInstalled
+        }
     }
 
     private static func open(_ url: String) {
@@ -725,6 +953,9 @@ final class StatusMenu: NSObject {
 
     private func pickAndSendFile(fleet: HostFleet) {
         popover.performClose()
+        // The iPad shown now receives the file, not whichever has focus when the panel closes (CR-057).
+        guard let controller = fleet.focus else { return }
+        let recipient = RecipientBinding(expected: controller.activePeerFingerprint)
         let panel = NSOpenPanel()
         panel.title = "Send File to iPad"
         panel.prompt = "Send"
@@ -733,22 +964,30 @@ final class StatusMenu: NSObject {
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        fleet.sendFile(url: url)
+        fleet.sendFile(url: url, to: controller, recipient: recipient)
         refresh()
     }
 
-    private func forgetPaired() {
+    /// Forgets one paired iPad, or all with nil; its live session ends and the
+    /// next new iPad asks you to confirm its code (CL-002, owner P-058).
+    private func forgetPaired(_ fingerprint: String?) {
         popover.performClose()
+        let name = fingerprint.flatMap { fp in controller?.trust.peer(fingerprint: fp)?.name } ?? "this iPad"
         let alert = NSAlert()
-        alert.messageText = "Forget all paired iPads?"
-        alert.informativeText = "The next iPad that connects is paired automatically. The current session keeps running until it disconnects."
+        alert.messageText = fingerprint == nil ? "Forget all paired iPads?" : "Forget \(name)?"
+        alert.informativeText = (fingerprint == nil ? "Connected iPads disconnect now. " : "If it is connected, it disconnects now. ")
+            + "To use it again, connect it with a USB-C cable and confirm the pairing code on this Mac."
         alert.addButton(withTitle: "Forget")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        (controller?.trust ?? TrustStore(keychainService: "dev.wireddisplay.host")).forgetAllPeers()
-        fleet?.forgetDecodeLimits()
-        Log.info("paired iPads forgotten by the user")
+        do {
+            try fleet?.forgetPeers(fingerprint.map { [$0] })
+        } catch {
+            Log.warn("forget paired iPad failed: \(error.localizedDescription)")
+        }
+        if fingerprint == nil { fleet?.forgetDecodeLimits() }
+        Log.info(fingerprint == nil ? "paired iPads forgotten by the user" : "paired iPad \(String(fingerprint!.prefix(8))) forgotten by the user")
         refresh()
     }
 
@@ -781,7 +1020,9 @@ final class StatusMenu: NSObject {
             let err = NSAlert()
             err.alertStyle = .warning
             err.messageText = "Could Not Save to Keychain"
-            err.informativeText = "macOS Keychain refused to store the password. Check that your login keychain is unlocked and try again."
+            err.informativeText = fleet?.localAuthAutofill.lastSaveStatus == errSecInteractionNotAllowed
+                ? "The keychain is still locked. Unlock your Mac once with its password (not the iPad), then try again."
+                : "macOS Keychain refused to store the password. Check that your login keychain is unlocked and try again."
             err.addButton(withTitle: "OK")
             err.runModal()
             return
@@ -889,8 +1130,16 @@ final class StatusMenu: NSObject {
             fleet?.stop()
         }
         fleet?.audioRouter.handBackBeforeQuit()
-        if exitAfter { exit(0) }
+        guard exitAfter, !exitScheduled else { return }
+        exitScheduled = true
+        // Like quit(): give the session queues a moment to release held keys
+        // and buttons on the Mac before the process ends (CL-022).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.fleet?.audioRouter.handBackBeforeQuit()
+            exit(0)
+        }
     }
+    private var exitScheduled = false
 
     // MARK: Setup Assistant
 
@@ -929,18 +1178,42 @@ final class StatusMenu: NSObject {
     static let askedScreenRecordingKey = "setupAssistant.askedScreenRecording"
     private static let askedAccessibilityKey = "setupAssistant.askedAccessibility"
 
+    static func firstRunReadiness(fleet: HostFleet?) -> FirstRunReadiness {
+        let inApplications = AudioExtensionLocationPolicy.isEligible(bundlePath: Bundle.main.bundleURL.path)
+        let screenRecording = CGPreflightScreenCaptureAccess()
+        let pairedCount = TrustStore(keychainService: "dev.wireddisplay.host").peers.count
+        let controllers = fleet?.controllers ?? []
+        let firstFrameSent = controllers.contains { $0.hasSentFirstVideoFrame }
+        var pairingCode: String?
+        var pairingDeviceName: String?
+        for c in controllers {
+            if let fleet, case .pairing(let code) = fleet.state(of: c) {
+                pairingCode = code
+                pairingDeviceName = c.status.iPadName
+                break
+            }
+        }
+        return FirstRunReadiness(
+            inApplications: inApplications,
+            screenRecording: screenRecording,
+            pairedCount: pairedCount,
+            firstFrameSent: firstFrameSent,
+            pairingCode: pairingCode,
+            pairingDeviceName: pairingDeviceName
+        )
+    }
+
     func showSetupAssistantIfNeeded() {
-        guard SetupAssistantLaunch.shouldShow(seenVersion: SetupAssistantWindow.seenVersion,
-                                              readiness: Self.setupReadiness(fleet: fleet)) else { return }
+        guard FirstRunLaunchPolicy.shouldShowMacFirstRun(
+            seenVersion: SetupAssistantWindow.seenVersion,
+            currentVersion: SetupAssistantLaunch.currentVersion,
+            readiness: Self.firstRunReadiness(fleet: fleet)
+        ) else { return }
         showSetupAssistant()
     }
 
     func showSetupAssistant() {
         var a = SetupActions()
-        a.setTransportMode = { [weak self] mode in
-            self?.fleet?.setTransportMode(mode)
-            self?.refresh()
-        }
         a.allowScreenRecording = {
             let defaults = UserDefaults.standard
             if !defaults.bool(forKey: Self.askedScreenRecordingKey) {
@@ -950,35 +1223,13 @@ final class StatusMenu: NSObject {
                 Self.open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
             }
         }
-        a.allowAccessibility = {
-            let defaults = UserDefaults.standard
-            if !defaults.bool(forKey: Self.askedAccessibilityKey) {
-                defaults.set(true, forKey: Self.askedAccessibilityKey)
-                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            } else {
-                Self.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-            }
+        a.relaunchHost = { [weak self] in
+            self?.model.actions.relaunchHost()
         }
-        a.allowMicrophone = {
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    Log.info("Microphone permission (Setup Assistant): \(granted ? "granted" : "denied")")
-                }
-            } else {
-                Self.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-            }
+        a.openSettings = { [weak self] in
+            self?.openSettingsWindow()
         }
-        a.installAudioDriver = { [weak self] in
-            AudioDriverProbe.invalidate()
-            self?.installAudioDriverAction()
-        }
-        a.installTouchID = { [weak self] in
-            self?.runBundledScript(folder: "TouchID", scriptName: "InstallTouchID.command", label: "Touch ID")
-        }
-        a.installCameraExtension = { CameraExtensionManager.shared.install() }
-        let mode = fleet?.options.transportMode ?? HostController.savedTransportMode
-        setupAssistant.show(readiness: { [weak self] in Self.setupReadiness(fleet: self?.fleet) },
-                            transportMode: mode, actions: a)
+        setupAssistant.show(readiness: { [weak self] in Self.firstRunReadiness(fleet: self?.fleet) }, actions: a)
     }
 
     private func installAudioDriverAction() {
@@ -1041,12 +1292,18 @@ func renderPanelPreviews(to directory: String) {
     sample.screenRecording = true
     sample.speaker = true
     sample.audioDriver = AudioDriverSetup(installed: true, loaded: true, matchesBundled: true)
+    if AudioExtensionManager.isBundledInCurrentApp {
+        sample.audioExtensionBundled = true
+        sample.audioExtensionInApplications = true
+        sample.audioExtensionStatus = .ready
+        sample.audioBackend = .driverKit
+    }
     sample.paired = [.init(name: "Alex’s iPad", model: "iPad Air 13-inch (M2)", key: "0d7238ca"), .init(name: "iPad", model: nil, key: "77c0e3a7")]
     sample.connectionCode = "190 333"
     sample.openAtLogin = true
     sample.version = "0.2.0"
     for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-        for tab in PanelModel.Tab.allCases {
+        for tab in StatusMenu.renderTabs {
             let model = PanelModel()
             model.snapshot = sample
             model.tab = tab
@@ -1087,6 +1344,12 @@ func renderPanelLive(to directory: String) async {
     sample.screenRecording = true
     sample.speaker = true
     sample.audioDriver = AudioDriverSetup(installed: true, loaded: true, matchesBundled: true)
+    if AudioExtensionManager.isBundledInCurrentApp {
+        sample.audioExtensionBundled = true
+        sample.audioExtensionInApplications = true
+        sample.audioExtensionStatus = .ready
+        sample.audioBackend = .driverKit
+    }
     sample.paired = [.init(name: "Alex’s iPad", model: "iPad Air 13-inch (M2)", key: "0d7238ca"), .init(name: "iPad", model: nil, key: "77c0e3a7")]
     sample.connectionCode = "190 333"
     sample.openAtLogin = true
@@ -1096,7 +1359,7 @@ func renderPanelLive(to directory: String) async {
     sample.updateState = .available(.init(version: "0.6.0", url: URL(string: "https://github.com/sibawono/WiredDisplay/releases")!))
     let screen = NSScreen.screens.first { $0.localizedName.contains("WiredDisplay") } ?? NSScreen.main
     for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-        for tab in PanelModel.Tab.allCases {
+        for tab in StatusMenu.renderTabs {
             let model = PanelModel()
             model.snapshot = sample
             model.tab = tab
@@ -1141,8 +1404,8 @@ func renderPanelLive(to directory: String) async {
                 .write(to: URL(fileURLWithPath: name))
         }
 
-        // Also capture the full native macOS Settings window (Overview & Display) in Light & Dark.
-        for section in [SettingsSection.overview, SettingsSection.display] {
+        // Also capture the full native macOS Settings window (Overview, Display & Audio) in Light & Dark.
+        for section in [SettingsSection.overview, SettingsSection.display, SettingsSection.audio] {
             let model = PanelModel()
             var rich = sample
             rich.iPadBatteryLevel = 84
@@ -1189,6 +1452,65 @@ func renderPanelLive(to directory: String) async {
             try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: name))
         }
+
+        // When DriverKit audio is bundled, also capture Settings > Audio across
+        // Waiting, Ready, and Failed states (Light & Dark) for B1 visual audit.
+        if AudioExtensionManager.isBundledInCurrentApp {
+            let audioStates: [(String, AudioExtensionStatus, AudioDriverBackend)] = [
+                ("waiting", .needsApproval, .hal),
+                ("ready", .ready, .driverKit),
+                ("failed", .failed("macOS could not locate the DriverKit audio extension in WiredDisplayHost.app. Quit WiredDisplay, verify the app is in /Applications, and try again."), .hal),
+            ]
+            for (tag, extStatus, backend) in audioStates {
+                let model = PanelModel()
+                var rich = sample
+                rich.audioExtensionBundled = true
+                rich.audioExtensionInApplications = true
+                rich.audioExtensionStatus = extStatus
+                rich.audioBackend = backend
+                model.snapshot = rich
+                let state = SettingsWindowState()
+                state.selection = .audio
+                let hosting = NSHostingController(
+                    rootView: SettingsWindowView(
+                        model: model,
+                        state: state,
+                        initialScrollToDriverKit: true,
+                        initialExpandAudioMigration: tag == "ready"
+                    )
+                )
+                let win = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 880, height: 760),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered, defer: false
+                )
+                win.title = "WiredDisplay Settings"
+                win.toolbarStyle = .unified
+                win.appearance = NSAppearance(named: appearance)
+                win.contentViewController = hosting
+                if let frame = screen?.visibleFrame {
+                    win.setFrameOrigin(NSPoint(x: frame.midX - win.frame.width / 2, y: frame.midY - win.frame.height / 2))
+                }
+                win.orderFrontRegardless()
+                try? await Task.sleep(for: .milliseconds(650))
+                defer { win.orderOut(nil) }
+                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                      let target = content.windows.first(where: { $0.windowID == CGWindowID(win.windowNumber) }) else {
+                    Log.warn("render-panel-live: audio settings window (\(tag)) not shareable")
+                    continue
+                }
+                let configuration = SCStreamConfiguration()
+                let scale = win.backingScaleFactor
+                configuration.width = Int(win.frame.width * scale)
+                configuration.height = Int(win.frame.height * scale)
+                configuration.showsCursor = false
+                guard let image = try? await SCScreenshotManager.captureImage(
+                    contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: configuration) else { continue }
+                let name = "\(directory)/settings-audio-\(tag)-\(appearance == .aqua ? "light" : "dark").png"
+                try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+                    .write(to: URL(fileURLWithPath: name))
+            }
+        }
     }
 }
 
@@ -1198,39 +1520,38 @@ func renderPanelLive(to directory: String) async {
 /// requested or installed: the actions are empty.
 @MainActor
 func renderSetupLive(to directory: String) async {
-    let missing = SetupReadiness(screenRecording: true, accessibility: false, microphone: false,
-                                 audioDriver: .notInstalled, touchID: .notInstalled, touchIDKeyEnrolled: false,
-                                 camera: .notInstalled)
-    let ready = SetupReadiness(screenRecording: true, accessibility: true, microphone: true,
-                               audioDriver: .installed, touchID: .installed, touchIDKeyEnrolled: true, camera: .ready)
+    let samples: [(String, FirstRunReadiness)] = [
+        ("step1-screen-access", FirstRunReadiness(inApplications: true, screenRecording: false)),
+        ("step1-dmg-banner", FirstRunReadiness(inApplications: false, screenRecording: false)),
+        ("step2-connect-ipad", FirstRunReadiness(inApplications: true, screenRecording: true)),
+        ("step2-pairing-code", FirstRunReadiness(inApplications: true, screenRecording: true, pairedCount: 1,
+                                                 pairingCode: "670 059", pairingDeviceName: "iPad Air")),
+        ("done", FirstRunReadiness(inApplications: true, screenRecording: true, pairedCount: 1, firstFrameSent: true)),
+    ]
     for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-        for (label, sample) in [("missing", missing), ("ready", ready)] {
-            for step in SetupStep.allCases {
-                if label == "ready" && [.welcome, .connection].contains(step) { continue }
-                let model = SetupAssistantModel(readiness: sample, transportMode: .usbOnly)
-                model.step = step
-                let window = SetupAssistantWindow.makeWindow(model: model)
-                window.appearance = NSAppearance(named: appearance)
-                window.center()
-                NSApp.activate(ignoringOtherApps: true)
-                window.makeKeyAndOrderFront(nil) // as people see it: the active window
-                try? await Task.sleep(for: .milliseconds(1200))
-                defer { window.orderOut(nil) }
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                      let target = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
-                    Log.warn("render-setup: window not shareable (Screen Recording permission?)")
-                    continue
-                }
-                let configuration = SCStreamConfiguration()
-                configuration.width = Int(window.frame.width * window.backingScaleFactor)
-                configuration.height = Int(window.frame.height * window.backingScaleFactor)
-                configuration.showsCursor = false
-                guard let image = try? await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: configuration) else { continue }
-                let name = "\(directory)/setup-\(step.rawValue)-\(step)-\(label)-\(appearance == .aqua ? "light" : "dark").png"
-                try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
-                    .write(to: URL(fileURLWithPath: name))
+        for (label, sample) in samples {
+            let model = SetupAssistantModel(readiness: sample)
+            let window = SetupAssistantWindow.makeWindow(model: model)
+            window.appearance = NSAppearance(named: appearance)
+            window.center()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            try? await Task.sleep(for: .milliseconds(900))
+            defer { window.orderOut(nil) }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let target = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
+                Log.warn("render-setup: window not shareable (Screen Recording permission?)")
+                continue
             }
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int(window.frame.width * window.backingScaleFactor)
+            configuration.height = Int(window.frame.height * window.backingScaleFactor)
+            configuration.showsCursor = false
+            guard let image = try? await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: configuration) else { continue }
+            let name = "\(directory)/setup-\(label)-\(appearance == .aqua ? "light" : "dark").png"
+            try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: name))
         }
     }
 }
@@ -1266,6 +1587,7 @@ func parseOptions() -> HostController.Options {
             CameraBridge.testDropEvery = n
         case "--test-camera-cycles": _ = value() // read below, after the fleet starts
         case "--trace-keys": continue // read by BrightnessKeys
+        case "--frame-trace": continue // read by FrameSampling
         case "--render-panel", "--render-panel-live", "--render-setup", "--self-check-panel": _ = arguments.isEmpty ? "" : arguments.removeFirst()
         case "--power-efficient": VideoEncoder.powerEfficient = true
         case "--periodic-keyframes": VideoEncoder.periodicKeyframes = true
@@ -1284,6 +1606,11 @@ func parseOptions() -> HostController.Options {
         case "--force-refresh":
             guard let fps = Int(value()), (24...120).contains(fps) else { fail("--force-refresh expects 24...120") }
             options.forceRefresh = fps
+        case "--refresh-deadline":
+            guard let ms = Double(value()), ms.isFinite, ms >= 0, ms <= 100 else {
+                fail("--refresh-deadline expects 0...100 (ms)")
+            }
+            options.refreshDeadlineMs = ms > 0 ? ms : nil
         case "--codec":
             switch value() {
             case "h264": options.codec = .h264
@@ -1308,7 +1635,9 @@ func parseOptions() -> HostController.Options {
             }
         case "--space":
             let raw = value()
-            guard let space = VirtualDisplayController.Space(rawValue: raw) else { fail("unknown space \(raw) (native, more, most)") }
+            guard let space = VirtualDisplayController.Space(rawValue: raw) else {
+                fail("unknown space \(raw) (largest, larger, native, more, most)")
+            }
             options.space = space
         case "--transport":
             let raw = value()
@@ -1321,6 +1650,9 @@ func parseOptions() -> HostController.Options {
             guard let fps = Int(value()), (24...120).contains(fps) else { fail("--fps expects 24...120") }
             options.fps = fps
             options.fpsOverride = fps
+        case "--audio-backend":
+            let raw = value()
+            guard AudioDriverBackend(rawValue: raw) != nil else { fail("unknown audio backend \(raw) (hal, driverKit)") }
         case let other where other.hasPrefix("-psn_"): continue // Finder launch argument
         default: fail("unknown flag \(flag)")
         }
@@ -1357,6 +1689,12 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-panel"), index + 1
     exit(0)
 }
 
+if MainActor.assumeIsolated({ AudioExtensionManager.runCLIIfRequested() }) {
+    exit(0)
+}
+
+// Before anything else writes defaults: an empty domain means a new install (P-050).
+ClipboardSync.applyLaunchDefault()
 let options = parseOptions()
 Log.info("WiredDisplayHost starting; input \(options.allowInput ? "enabled" : "disabled"), codec \(options.codec.map { "\($0)" } ?? "h264"), \(options.bitrateMbps) Mbit/s, \(options.fpsOverride.map { "\($0) fps" } ?? "refresh follows the iPad (max 120)"), colour \(options.displayP3 ? "Display P3" : "sRGB")")
 // First launch: the Setup Assistant asks for each permission in context
@@ -1393,6 +1731,13 @@ MainActor.assumeIsolated {
     // One controller per cabled iPad (D-041).
     let fleet = HostFleet(options: options, confirmPairing: StatusMenu.confirmPairing)
     menu.attach(fleet)
+    // Optional CLI backend override for K-010 Step 5 interleaved A/B testing
+    // (`--audio-backend hal` or `--audio-backend driverKit`; defaults to `.hal`).
+    var cliAudioBackend: AudioDriverBackend?
+    if let idx = CommandLine.arguments.firstIndex(of: "--audio-backend"), idx + 1 < CommandLine.arguments.count {
+        cliAudioBackend = AudioDriverBackend(rawValue: CommandLine.arguments[idx + 1])
+    }
+    fleet.applyInitialAudioBackend(cliOverride: cliAudioBackend)
     fleet.start()
     if setupAssistantWillShow { menu.showSetupAssistantIfNeeded() }
     // Sleep, wake, lock, screensaver, user switching (docs/POWER_LOCK_WAKE.md).

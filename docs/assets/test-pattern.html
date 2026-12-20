@@ -59,9 +59,12 @@
     const t = (now - start) / 1000;
     ticker.textContent = `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(3).padStart(6, '0')}`;
     frames++;
-    if (now - last >= 1000) { fps.textContent = `${frames} fps (Mac render)`; frames = 0; last = now; }
+    // Frames per elapsed second, not the raw count of a window that may run long (CR-048).
+    if (now - last >= 1000) { fps.textContent = `${Math.round(frames * 1000 / (now - last))} fps (Mac render)`; frames = 0; last = now; }
     requestAnimationFrame(tick);
   }
+  // A hidden tab pauses the callbacks: start a fresh window when it comes back (CR-048).
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { frames = 0; last = performance.now(); } });
   requestAnimationFrame(tick);
 </script>
 </body></html>

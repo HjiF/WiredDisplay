@@ -85,12 +85,21 @@ final class SecureChannelTests: XCTestCase {
     }
 
     func testTamperedPayloadOrHeaderIsRejected() throws {
-        for index in [10, 20, FrameHeader.encodedLength + 2] { // timestamp, sequence region, ciphertext
+        // Layout: 8...15 session ID, 16...23 sequence, 24...31 timestamp, then ciphertext (CR-050).
+        let cases: [(index: Int, what: String, isExpected: (Error) -> Bool)] = [
+            (10, "session ID", { if case SequenceValidator.Violation.wrongSession = $0 { true } else { false } }),
+            (20, "sequence", { $0 as? SecureChannel.Error == .decryptFailed || $0 is SequenceValidator.Violation }),
+            (26, "timestamp", { $0 as? SecureChannel.Error == .decryptFailed }),
+            (FrameHeader.encodedLength + 2, "ciphertext", { $0 as? SecureChannel.Error == .decryptFailed }),
+        ]
+        for c in cases {
             let (host, client) = try handshake()
             try host.send(.video, [1, 2, 3, 4], keyframe: false)
             var wire = host.outbox.removeFirst()
-            wire[index] ^= 0x01
-            XCTAssertThrowsError(try client.receive(wire), "byte \(index)")
+            wire[c.index] ^= 0x01
+            XCTAssertThrowsError(try client.receive(wire), c.what) { error in
+                XCTAssertTrue(c.isExpected(error), "\(c.what): unexpected \(error)")
+            }
         }
     }
 
@@ -319,6 +328,46 @@ final class TransformGestureTests: XCTestCase {
     }
 }
 
+final class ChordKeyRouterTests: XCTestCase {
+    private let control: UInt16 = 0xE0, command: UInt16 = 0xE3, tab: UInt16 = 0x2B, q: UInt16 = 0x14
+
+    /// CR-034: turning remapping off mid-chord must still release the synthesised Command.
+    func testDisablingRemapDuringChordReleasesCommand() {
+        var router = ChordKeyRouter()
+        _ = router.key(usage: control, down: true, remapEnabled: true)
+        XCTAssertEqual(router.key(usage: tab, down: true, remapEnabled: true),
+                       [.key(usage: control, down: false), .key(usage: command, down: true), .key(usage: tab, down: true)])
+        XCTAssertEqual(router.key(usage: tab, down: false, remapEnabled: false), [.key(usage: tab, down: false)])
+        XCTAssertEqual(router.key(usage: control, down: false, remapEnabled: false), [.key(usage: command, down: false)])
+        XCTAssertTrue(router.heldKeys.isEmpty)
+        // The next chord uses the new setting: Q goes through unmodified.
+        XCTAssertEqual(router.key(usage: q, down: true, remapEnabled: false), [.key(usage: q, down: true)])
+        XCTAssertEqual(router.key(usage: q, down: false, remapEnabled: false), [.key(usage: q, down: false)])
+    }
+
+    func testEnablingRemapDuringChordKeepsRawChord() {
+        var router = ChordKeyRouter()
+        XCTAssertEqual(router.key(usage: control, down: true, remapEnabled: false), [.key(usage: control, down: true)])
+        XCTAssertEqual(router.key(usage: tab, down: true, remapEnabled: true), [.key(usage: tab, down: true)])
+        XCTAssertEqual(router.key(usage: tab, down: false, remapEnabled: true), [.key(usage: tab, down: false)])
+        XCTAssertEqual(router.key(usage: control, down: false, remapEnabled: true), [.key(usage: control, down: false)])
+    }
+
+    func testReleaseAllLiftsCommandAndModifiersLast() {
+        var router = ChordKeyRouter()
+        _ = router.key(usage: control, down: true, remapEnabled: true)
+        _ = router.key(usage: tab, down: true, remapEnabled: true)
+        let events = router.releaseAll { $0 >= 0xE0 }
+        XCTAssertEqual(events, [.key(usage: tab, down: false), .key(usage: command, down: false)])
+        XCTAssertTrue(router.heldKeys.isEmpty)
+    }
+
+    func testUnknownReleaseIsIgnored() {
+        var router = ChordKeyRouter()
+        XCTAssertEqual(router.key(usage: tab, down: false, remapEnabled: true), [])
+    }
+}
+
 final class ShortcutRemapperTests: XCTestCase {
     private let control: UInt16 = 0xE0, shift: UInt16 = 0xE1, command: UInt16 = 0xE3, tab: UInt16 = 0x2B
 
@@ -333,6 +382,25 @@ final class ShortcutRemapperTests: XCTestCase {
         XCTAssertEqual(remapper.key(usage: tab, down: false), [.key(usage: tab, down: false)])
         XCTAssertEqual(remapper.key(usage: control, down: false), [.key(usage: command, down: false)])
         XCTAssertFalse(remapper.isRemapping)
+    }
+
+    /// CR-011: the physical left Command and the one Control stands in for are one key on the Mac.
+    func testPhysicalCommandDuringRemapIsNotReleasedEarly() {
+        var remapper = ShortcutRemapper()
+        _ = remapper.key(usage: control, down: true)
+        _ = remapper.key(usage: tab, down: true)
+        XCTAssertEqual(remapper.key(usage: command, down: true), []) // already down on the Mac
+        XCTAssertEqual(remapper.key(usage: control, down: false), []) // physical Command still held
+        XCTAssertEqual(remapper.key(usage: command, down: false), [.key(usage: command, down: false)])
+    }
+
+    func testPhysicalCommandReleasedFirstKeepsCommandForControl() {
+        var remapper = ShortcutRemapper()
+        _ = remapper.key(usage: control, down: true)
+        _ = remapper.key(usage: tab, down: true)
+        _ = remapper.key(usage: command, down: true)
+        XCTAssertEqual(remapper.key(usage: command, down: false), []) // Control still holds it
+        XCTAssertEqual(remapper.key(usage: control, down: false), [.key(usage: command, down: false)])
     }
 
     func testScreenshotNeedsShiftAndOtherControlShortcutsPassThrough() {
@@ -393,6 +461,7 @@ final class ShortcutRemapperTests: XCTestCase {
 
     func testDisplaySpaceQualityAndStylusMessagesRoundTrip() throws {
         XCTAssertEqual(try SessionCodec.decodeControl(SessionCodec.encode(.displaySpace(2))), .displaySpace(2))
+        XCTAssertEqual(try SessionCodec.decodeControl(SessionCodec.encode(.displaySpace(4))), .displaySpace(4))
         XCTAssertEqual(try SessionCodec.decodeControl(SessionCodec.encode(.qualityPreset(1))), .qualityPreset(1))
         XCTAssertThrowsError(try SessionCodec.decodeControl(SessionCodec.encode(.displaySpace(5))))
         XCTAssertThrowsError(try SessionCodec.decodeControl(SessionCodec.encode(.qualityPreset(9))))
@@ -452,8 +521,11 @@ final class DecodeLimitTests: XCTestCase {
 
         // Canonical payload format must match pam_wireddisplay.c byte-for-byte.
         let canonical = BiometricAuthMessage.canonical(service: "sudo", username: "alice", nonce: nonce)
-        XCTAssertEqual(Array(canonical.prefix(20)), Array("WiredDisplay PAM v1\0".utf8))
-        XCTAssertEqual(Array(canonical.suffix(32)), nonce)
+        // The whole message, as pam_wireddisplay.c builds it (CR-051):
+        // "WiredDisplay PAM v1\0" || service || "\0" || username || "\0" || nonce(32).
+        let expected = Array("WiredDisplay PAM v1\0".utf8) + Array("sudo\0".utf8) + Array("alice\0".utf8) + nonce
+        XCTAssertEqual(canonical, expected)
+        XCTAssertEqual(canonical.count, 20 + 5 + 6 + 32)
 
         // Reject invalid nonce length and invalid public key length.
         XCTAssertThrowsError(try SessionCodec.decodeControl(
@@ -525,6 +597,8 @@ final class CursorMessageTests: XCTestCase {
         XCTAssertEqual(FileTransferSupport.sanitizeFilename("../../etc/passwd"), "passwd")
         XCTAssertEqual(FileTransferSupport.sanitizeFilename("   "), "WiredDisplay-File")
         XCTAssertEqual(FileTransferSupport.sanitizeFilename(" .hidden"), "hidden")
+        XCTAssertEqual(FileTransferSupport.sanitizeFilename("photo\u{202E}gpj.app"), "photogpj.app") // CL-003
+        XCTAssertEqual(FileTransferSupport.sanitizeFilename("a\u{200B}b.txt"), "ab.txt")
         let hugeExt = "a." + String(repeating: "x", count: 300)
         XCTAssertLessThanOrEqual(FileTransferSupport.sanitizeFilename(hugeExt).utf8.count, FileTransferSupport.maxFilenameBytes)
         XCTAssertThrowsError(try SessionCodec.decodeControl(

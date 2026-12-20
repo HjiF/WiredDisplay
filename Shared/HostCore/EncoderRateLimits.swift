@@ -80,7 +80,16 @@ public enum EncoderRateLimits {
     /// Slower bursts (typing, clicks, idle updates) flush synchronously for ~9.6 ms latency.
     public static let motionPipelineThresholdNanos: UInt64 = 25_000_000
 
-    public static func shouldPipelineHEVC(sinceLastSubmitNanos delta: UInt64?) -> Bool {
+    /// Maximum concurrent in-flight encodes inside VideoToolbox.
+    /// 4:2:0 lanes sustain 60/120 Hz at ~10 ms/frame and pipeline up to 3 frames;
+    /// full 4:4:4 10-bit flushes per-frame at depth 1 so frames never pile up
+    /// inside VideoToolbox's lookahead buffer (K-018 / BN-01).
+    public static func maxInFlightEncode(isFull444: Bool) -> Int {
+        isFull444 ? 1 : 3
+    }
+
+    public static func shouldPipelineHEVC(sinceLastSubmitNanos delta: UInt64?, isFull444: Bool = false) -> Bool {
+        if isFull444 { return false }
         guard let delta else { return false }
         return delta < motionPipelineThresholdNanos
     }

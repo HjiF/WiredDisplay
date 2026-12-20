@@ -104,6 +104,7 @@ do {
         var parser = FrameParser()
         var validator = SequenceValidator(sessionID: sessionID)
         var roundTrips: [Double] = []
+        var parseMs = 0.0
         let total = megabytes * 1024 * 1024
         var sent = 0
         var sequence: UInt64 = 0
@@ -131,9 +132,14 @@ do {
                                   timestampNanos: nowNanos(), payload: payload)
             let wire = try frame.encoded()
             let t0 = nowNanos()
-            try parser.append(try connection.exchange(wire, expecting: wire.count))
-            guard let echoed = try parser.next() else { fail("echo did not contain a complete frame", code: 4) }
+            let reply = try connection.exchange(wire, expecting: wire.count)
+            // Echo time only: the socket exchange, including the iPad echo server's own
+            // work. Parsing is timed apart (CR-029).
             roundTrips.append(Double(nowNanos() - t0) / 1_000_000)
+            let p0 = nowNanos()
+            try parser.append(reply)
+            guard let echoed = try parser.next() else { fail("echo did not contain a complete frame", code: 4) }
+            parseMs += Double(nowNanos() - p0) / 1_000_000
             try validator.accept(echoed.header)
             guard echoed == frame else { fail("echo mismatch at sequence \(sequence): data corrupted in transit", code: 4) }
             sent += size
@@ -143,16 +149,16 @@ do {
         let seconds = Double(nowNanos() - started) / 1_000_000_000
         let sorted = roundTrips.sorted()
         func percentile(_ p: Double) -> Double { sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
-        // On-the-wire time only (excludes building and verifying frames).
-        // During each exchange the frame travels out and back concurrently, so
-        // this is the rate sustained in EACH direction at the same time.
+        // Application-level echo time: the cable both ways plus the iPad echo server, not
+        // parsing or building frames here. During each exchange the frame travels out and
+        // back concurrently, so this is the rate sustained in EACH direction at once.
         let wireSeconds = roundTrips.reduce(0, +) / 1000
         let perDirection = Double(sent) * 8 / 1_000_000 / wireSeconds
-        print(String(format: "RESULT: %d MiB echoed and verified in %.2fs (%.2fs on the wire), %d frames of %d KiB",
-                     megabytes, seconds, wireSeconds, sorted.count, chunk / 1024))
+        print(String(format: "RESULT: %d MiB echoed and verified in %.2fs (%.2fs in echo exchanges, %.2fs parsing), %d frames of %d KiB",
+                     megabytes, seconds, wireSeconds, parseMs / 1000, sorted.count, chunk / 1024))
         print(String(format: "  throughput: %.0f Mbit/s in each direction simultaneously (%.0f Mbit/s total)",
                      perDirection, perDirection * 2))
-        print(String(format: "  frame round trip ms: min %.2f  p50 %.2f  p95 %.2f  max %.2f", sorted.first ?? 0, percentile(0.5), percentile(0.95), sorted.last ?? 0))
+        print(String(format: "  application echo round trip ms: min %.2f  p50 %.2f  p95 %.2f  max %.2f", sorted.first ?? 0, percentile(0.5), percentile(0.95), sorted.last ?? 0))
     default:
         fail("unknown command \(command)", code: 64)
     }

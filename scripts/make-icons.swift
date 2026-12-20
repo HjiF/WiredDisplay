@@ -1,6 +1,9 @@
 // Renders the WiredDisplay icons: an iPad in the style of the Sidecar icon.
 //
-// usage: swift scripts/make-icons.swift <output-dir>
+// The older artwork generator; the shipped icons come from scripts/make-icons.sh.
+// It needs the menu bar glyph from the host, so it is built with that file (CR-045):
+//   d=$(mktemp -d); cp scripts/make-icons.swift "$d/main.swift"
+//   swiftc "$d/main.swift" macOSHost/Host/MenuBarIcon.swift -o "$d/make-icons" && "$d/make-icons" <output-dir>
 // writes: AppIcon-iPad-1024.png (full bleed, Continuity style; iPadOS applies the mask),
 //         AppIcon.iconset/ (the same artwork in the macOS squircle, for iconutil),
 //         MenuBar-preview.png (the menu bar glyph at 8x, both states).

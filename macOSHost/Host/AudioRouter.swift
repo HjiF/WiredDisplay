@@ -1,6 +1,7 @@
 import CoreAudio
 import Foundation
 import os
+import WDHostCore
 import WDMacAudio
 
 /// Automatic audio device switching (D-034, user request): headphones that
@@ -30,6 +31,49 @@ final class AudioRouter: @unchecked Sendable {
     /// where sound goes back to when the iPad stops carrying it.
     private let lastRealOutput = OSAllocatedUnfairLock<AudioDeviceID?>(initialState: nil)
     private var lastRealInput: AudioDeviceID?
+    /// Active virtual audio backend (defaults to legacy `.hal`; `.driverKit` is opt-in).
+    private let activeBackend = OSAllocatedUnfairLock<AudioDriverBackend>(initialState: .hal)
+    /// Optional notification fired on Core Audio device list changes (used when `.dext` is bundled).
+    var onDevicesChanged: (@Sendable () -> Void)?
+
+    var backend: AudioDriverBackend {
+        activeBackend.withLock { $0 }
+    }
+
+    /// Switches the router's active backend cleanly: updates `activeBackend`
+    /// synchronously so readers see the new backend immediately, then restores
+    /// default output/input off the old virtual device to `lastRealOutput`/`lastRealInput`
+    /// and re-routes if the iPad is actively carrying audio.
+    func setBackend(_ newBackend: AudioDriverBackend) {
+        let old = activeBackend.withLock { current -> AudioDriverBackend in
+            let prev = current
+            current = newBackend
+            return prev
+        }
+        guard old != newBackend else { return }
+        queue.async { [self] in
+            restoreFromIPad(input: false)
+            restoreFromIPad(input: true)
+            Log.info("audio-router: backend switched \(old.rawValue) -> \(newBackend.rawValue)")
+            guard isEnabled else { return }
+            let devices = AudioDevices.all()
+            if iPadSpeaker, !devices.contains(where: isHeadphoneOutput) {
+                select(.speaker, input: false, reason: "audio backend switched to \(newBackend.rawValue)")
+            }
+            if iPadMicrophone, !usesHeadsetMicrophone || !devices.contains(where: { isHeadsetInput($0, among: devices) }) {
+                select(.microphone, input: true, reason: "audio backend switched to \(newBackend.rawValue)")
+            }
+        }
+    }
+
+    /// Restores default output and input off any WiredDisplay virtual device back to
+    /// physical Mac devices (used when `.driverKit` disappears and HAL is unavailable).
+    func restoreToPhysicalDevices() {
+        queue.async { [self] in
+            restoreFromIPad(input: false)
+            restoreFromIPad(input: true)
+        }
+    }
 
     var isEnabled: Bool {
         get { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
@@ -85,7 +129,7 @@ final class AudioRouter: @unchecked Sendable {
     func preferredMacSpeaker() -> AudioDeviceID? {
         let devices = AudioDevices.all()
         let isPhysical: (AudioDeviceInfo) -> Bool = { info in
-            WiredAudioDevice(rawValue: info.uid) == nil
+            !WiredAudioDevice.isWiredDisplayUID(info.uid)
                 && info.outputChannels > 0
                 && info.transport != kAudioDeviceTransportTypeVirtual
                 && info.transport != kAudioDeviceTransportTypeAggregate
@@ -105,7 +149,9 @@ final class AudioRouter: @unchecked Sendable {
     }
 
     private func isWired(_ id: AudioDeviceID) -> Bool {
-        WiredAudioDevice.allCases.contains { (try? AudioDevices.find($0)) == id }
+        AudioDriverBackend.allCases.contains { candidate in
+            WiredAudioDevice.allCases.contains { (try? AudioDevices.find($0, backend: candidate)) == id }
+        }
     }
 
     /// The iPad stopped carrying a direction (switched off, unplugged, app
@@ -118,7 +164,7 @@ final class AudioRouter: @unchecked Sendable {
         guard current != 0, isWired(current) else { return }
         let devices = AudioDevices.all()
         let usable: (AudioDeviceInfo) -> Bool = { info in
-            WiredAudioDevice(rawValue: info.uid) == nil && (input ? info.inputChannels > 0 : info.outputChannels > 0)
+            !WiredAudioDevice.isWiredDisplayUID(info.uid) && (input ? info.inputChannels > 0 : info.outputChannels > 0)
         }
         let remembered = input ? lastRealInput : lastRealOutput.withLock { $0 }
         let target = devices.first { $0.id == remembered && usable($0) }
@@ -175,6 +221,7 @@ final class AudioRouter: @unchecked Sendable {
         let added = now.filter { known[$0.id] == nil }
         let removed = known.values.filter { current[$0.id] == nil }
         known = current
+        onDevicesChanged?()
         guard isEnabled else { return }
 
         if let headphones = added.first(where: isHeadphoneOutput) {
@@ -213,7 +260,7 @@ final class AudioRouter: @unchecked Sendable {
             return
         }
         guard isEnabled, !usesHeadsetMicrophone, Date().timeIntervalSince(headphonesArrived) < 5 else { return }
-        if iPadMicrophone, let iPad = try? AudioDevices.find(.microphone) {
+        if iPadMicrophone, let iPad = try? AudioDevices.find(.microphone, backend: backend) {
             setDefault(iPad, input: true, reason: "output only: keeping the iPad microphone")
         } else if let previous = lastOtherInput, devices.contains(where: { $0.id == previous }) {
             setDefault(previous, input: true, reason: "output only: keeping the previous microphone")
@@ -221,7 +268,7 @@ final class AudioRouter: @unchecked Sendable {
     }
 
     private func select(_ device: WiredAudioDevice, input: Bool, reason: String) {
-        guard let id = try? AudioDevices.find(device) else { return }
+        guard let id = try? AudioDevices.find(device, backend: backend) else { return }
         setDefault(id, input: input, reason: reason)
     }
 
@@ -247,7 +294,7 @@ final class AudioRouter: @unchecked Sendable {
     /// (USB-C earphones, headsets, dongles) and the headphone jack. Not
     /// speakers, displays, virtual or aggregate devices.
     private func isHeadphoneOutput(_ device: AudioDeviceInfo) -> Bool {
-        guard device.outputChannels > 0, WiredAudioDevice(rawValue: device.uid) == nil,
+        guard device.outputChannels > 0, !WiredAudioDevice.isWiredDisplayUID(device.uid),
               !Self.isDisplayOrDock(device) else { return false }
         switch device.transport {
         case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeUSB:
@@ -267,7 +314,7 @@ final class AudioRouter: @unchecked Sendable {
     /// shares the UID prefix with a headphone output, or comes and goes in the
     /// same change as one (`among`).
     private func isHeadsetInput(_ device: AudioDeviceInfo, among others: [AudioDeviceInfo], sameChange: Bool = false) -> Bool {
-        guard device.inputChannels > 0, WiredAudioDevice(rawValue: device.uid) == nil,
+        guard device.inputChannels > 0, !WiredAudioDevice.isWiredDisplayUID(device.uid),
               !Self.isDisplayOrDock(device) else { return false }
         switch device.transport {
         case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeUSB:

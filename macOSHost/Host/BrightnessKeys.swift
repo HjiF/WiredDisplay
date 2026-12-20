@@ -16,16 +16,21 @@ final class BrightnessKeys: @unchecked Sendable {
     private let lock = NSLock()
     private var controllers: [HostController] = []
     private var tap: CFMachPort? // tap thread only, after creation
+    private var tapSource: CFRunLoopSource? // tap thread only
+    private var tapRunLoop: CFRunLoop? // set once tap thread starts
     private var started = false
     private var warned = false
+    private var launchObserver: NSObjectProtocol?
 
     // NX_SYSDEFINED event, subtype NX_SUBTYPE_AUX_CONTROL_BUTTONS, keys from ev_keymap.h.
     private static let systemDefined = CGEventType(rawValue: 14)!
     private static let auxControlButtons: Int16 = 8
     private static let brightnessUp = 2, brightnessDown = 3
     /// Key codes third-party keyboards send for display brightness (HID
-    /// consumer "Display Brightness Increment/Decrement").
+    /// consumer "Display Brightness Increment/Decrement", plus F1=122 / F2=120
+    /// from compact keyboards like Fn+1 / Fn+2).
     private static let brightnessUpKeyCode: Int64 = 144, brightnessDownKeyCode: Int64 = 145
+    private static let f1KeyCode: Int64 = 122, f2KeyCode: Int64 = 120
     /// `--trace-keys`: log system-defined events and function-key presses
     /// (never letters or digits) for 10 min, to see what a keyboard sends.
     static let tracing = CommandLine.arguments.contains("--trace-keys")
@@ -42,15 +47,65 @@ final class BrightnessKeys: @unchecked Sendable {
         }
         guard first else { return }
         let thread = Thread { [self] in
+            let runLoop = CFRunLoopGetCurrent()
+            lock.withLock { tapRunLoop = runLoop }
             install()
             // Keep the run loop alive while the tap is retried.
             let keepAlive = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + 1e9, 0, 0, 0) { _ in }
-            CFRunLoopAddTimer(CFRunLoopGetCurrent(), keepAlive, .commonModes)
+            CFRunLoopAddTimer(runLoop, keepAlive, .commonModes)
             CFRunLoopRun()
         }
         thread.name = "wireddisplay.brightness-keys"
         thread.qualityOfService = .userInteractive
         thread.start()
+        DispatchQueue.main.async { [self] in
+            self.observeCompetingBrightnessApps()
+        }
+    }
+
+    /// Re-inserts our HID event tap at `.headInsertEventTap` so WiredDisplay stays ahead of
+    /// apps launched later (e.g. BetterDisplay, MonitorControl) that also register head taps
+    /// and would otherwise intercept brightness keys and software-dim the virtual display.
+    func reclaimHead() {
+        guard let runLoop = lock.withLock({ tapRunLoop }) else { return }
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [self] in
+            self.reinstallOnTapThread()
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    private func observeCompetingBrightnessApps() {
+        let competing: Set<String> = [
+            "pro.betterdisplay.BetterDisplay",
+            "me.guillaumeb.MonitorControl",
+            "fyi.lunar.Lunar",
+        ]
+        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let id = app.bundleIdentifier, competing.contains(id) else { return }
+            // Give the newly launched app a moment to install its tap, then reclaim head.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                self?.reclaimHead()
+            }
+        }
+    }
+
+    /// On the tap thread.
+    private func reinstallOnTapThread() {
+        if let existing = tap {
+            CGEvent.tapEnable(tap: existing, enable: false)
+            if let source = tapSource {
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
+                tapSource = nil
+            }
+            CFMachPortInvalidate(existing)
+            tap = nil
+        }
+        install()
     }
 
     /// Removes an unplugged iPad's controller so it can be deallocated.
@@ -100,6 +155,7 @@ final class BrightnessKeys: @unchecked Sendable {
         }
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        self.tapSource = source
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         Log.info("brightness keys: listening at \(level) level")
@@ -123,12 +179,27 @@ final class BrightnessKeys: @unchecked Sendable {
         }
         if type == .keyDown || type == .keyUp {
             let code = event.getIntegerValueField(.keyboardEventKeycode)
-            guard code == Self.brightnessUpKeyCode || code == Self.brightnessDownKeyCode,
-                  let controller = target else { return Unmanaged.passUnretained(event) }
+            let isUp: Bool
+            if code == Self.brightnessUpKeyCode {
+                isUp = true
+            } else if code == Self.brightnessDownKeyCode {
+                isUp = false
+            } else if code == Self.f1KeyCode || code == Self.f2KeyCode {
+                // Only treat F1/F2 (e.g. compact keyboard Fn+1 / Fn+2) as brightness when
+                // no Command/Control modifier is held (Option+Shift allowed for fine steps).
+                let disallowed: CGEventFlags = [.maskCommand, .maskControl]
+                guard event.flags.intersection(disallowed).isEmpty else {
+                    return Unmanaged.passUnretained(event)
+                }
+                isUp = (code == Self.f2KeyCode)
+            } else {
+                return Unmanaged.passUnretained(event)
+            }
+            guard let controller = target else { return Unmanaged.passUnretained(event) }
             if type == .keyDown {
                 let fine = event.flags.contains([.maskAlternate, .maskShift])
-                _ = controller.stepBrightness(up: code == Self.brightnessUpKeyCode, fine: fine)
-                Log.info("brightness key \(code == Self.brightnessUpKeyCode ? "up" : "down") (key code) -> iPad " +
+                _ = controller.stepBrightness(up: isUp, fine: fine)
+                Log.info("brightness key \(isUp ? "up" : "down") (key code \(code)) -> iPad " +
                          (controller.brightness.map { String(format: "%.2f", $0) } ?? "-"))
             }
             return nil

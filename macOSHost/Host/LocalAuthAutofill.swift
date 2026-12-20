@@ -148,6 +148,24 @@ final class LocalAuthAutofill: @unchecked Sendable {
         }
     }
 
+    /// Owner decision (A-010, "Setelah login pertama"): readable from the first Mac password
+    /// after start-up, so Auto-Fill still works after the Mac is unlocked with the iPad's
+    /// Face ID (that unlock does not open the Data Protection keychain). Never synced.
+    private static var passwordAccessibility: CFString { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }
+
+    /// The result of the last `savePassword`, for a precise message (`errSecInteractionNotAllowed`
+    /// means the keychain is still locked: no Mac password since start-up).
+    private(set) var lastSaveStatus: OSStatus = errSecSuccess
+
+    /// Moves a password saved by an older build (WhenUnlocked) to the current class. Runs
+    /// only while that item is readable, that is after a Mac-password unlock.
+    private static func migrateAccessibility() {
+        var match = baseKeychainQuery(dataProtection: true)
+        match[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let st = SecItemUpdate(match as CFDictionary, [kSecAttrAccessible as String: passwordAccessibility] as CFDictionary)
+        if st == errSecSuccess { Log.info("localauth: saved password now readable after the first Mac login") }
+    }
+
     private static func baseKeychainQuery(dataProtection: Bool) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -169,15 +187,16 @@ final class LocalAuthAutofill: @unchecked Sendable {
         SecItemDelete(Self.baseKeychainQuery(dataProtection: true) as CFDictionary)
         var dpAdd = Self.baseKeychainQuery(dataProtection: true)
         dpAdd[kSecValueData as String] = data
-        dpAdd[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        dpAdd[kSecAttrAccessible as String] = Self.passwordAccessibility
         var st = SecItemAdd(dpAdd as CFDictionary, nil)
         if st == errSecMissingEntitlement {
             SecItemDelete(Self.baseKeychainQuery(dataProtection: false) as CFDictionary)
             var legacyAdd = Self.baseKeychainQuery(dataProtection: false)
             legacyAdd[kSecValueData as String] = data
-            legacyAdd[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            legacyAdd[kSecAttrAccessible as String] = Self.passwordAccessibility
             st = SecItemAdd(legacyAdd as CFDictionary, nil)
         }
+        lastSaveStatus = st
         if st != errSecSuccess {
             Log.warn("localauth: Keychain save failed (OSStatus \(st))")
             return false
@@ -216,8 +235,12 @@ final class LocalAuthAutofill: @unchecked Sendable {
             legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
             st = SecItemCopyMatching(legacyQuery as CFDictionary, &ref)
         }
-        guard st == errSecSuccess, var data = ref as? Data else { return nil }
+        guard st == errSecSuccess, var data = ref as? Data else {
+            if st == errSecInteractionNotAllowed { Log.warn("localauth: password not readable yet (no Mac password since start-up)") }
+            return nil
+        }
         defer { data.resetBytes(in: 0..<data.count) }
+        migrateAccessibility()
         return String(data: data, encoding: .utf8)
     }
 
@@ -226,7 +249,7 @@ final class LocalAuthAutofill: @unchecked Sendable {
         dpQuery[kSecReturnAttributes as String] = false
         dpQuery[kSecMatchLimit as String] = kSecMatchLimitOne
         let st = SecItemCopyMatching(dpQuery as CFDictionary, nil)
-        if st == errSecSuccess { return true }
+        if st == errSecSuccess { migrateAccessibility(); return true }
         if st != errSecMissingEntitlement { return false }
         var legacyQuery = baseKeychainQuery(dataProtection: false)
         legacyQuery[kSecReturnAttributes as String] = false
@@ -626,25 +649,38 @@ final class LocalAuthAutofill: @unchecked Sendable {
                     case .standalone:
                         let promptText = extractPromptText(under: container, maxDepth: 4)
                         return .ready(pid: pid, window: container, ui: container, field: focused, promptText: promptText)
-                    case .systemSettingsSheet:
-                        // Hardened: System Settings panes must be an AXSheet with exactly one secure text field
-                        // (excludes multi-field forms such as Change Password).
-                        if cRole == "AXSheet" && countSecureFields(under: container, maxDepth: 6) == 1 {
-                            let promptText = extractPromptText(under: container, maxDepth: 4)
-                            return .ready(pid: pid, window: container, ui: container, field: focused, promptText: promptText)
+                    case .systemSettingsSheet, .passwordsApp, .safariSheet:
+                        // CL-011 (owner P-058): an app sheet is filled only when it looks like a
+                        // prompt for this Mac's password; the iPad shows which app asks.
+                        let kind: LocalAuthPolicy.AutofillSheetKind
+                        switch target {
+                        case .passwordsApp: kind = .passwords
+                        case .safariSheet: kind = .safari
+                        default: kind = .systemSettings
                         }
-                    case .passwordsApp:
-                        // Hardened: Apple Passwords unlock screen has exactly one secure field.
-                        if (cRole == "AXSheet" || cRole == "AXWindow") && countSecureFields(under: container, maxDepth: 6) == 1 {
-                            let promptText = extractPromptText(under: container, maxDepth: 4) ?? "Unlock Apple Passwords"
-                            return .ready(pid: pid, window: container, ui: container, field: focused, promptText: promptText)
+                        let promptText = extractPromptText(under: container, maxDepth: 4)
+                        let allowed = LocalAuthPolicy.allowsSheetAutofill(
+                            kind: kind,
+                            isSheet: cRole == "AXSheet",
+                            secureFields: countSecureFields(under: container, maxDepth: 6),
+                            plainTextFields: plainTextFieldValues(under: container, maxDepth: 6),
+                            crossedWebArea: hit?.crossedWebArea ?? true,
+                            promptText: promptText,
+                            macUserNames: [NSUserName(), NSFullUserName()]
+                        )
+                        if allowed, cRole == "AXSheet" || cRole == "AXWindow" {
+                            return .ready(pid: pid, window: container, ui: container, field: focused,
+                                          promptText: LocalAuthPolicy.labelledPrompt(promptText, kind: kind))
                         }
-                    case .safariSheet:
-                        // Hardened: Safari native Passwords sheet MUST be an AXSheet that NEVER crosses AXWebArea
-                        // (guarantees web page login forms can never trigger autofill).
-                        if cRole == "AXSheet", hit?.crossedWebArea == false, countSecureFields(under: container, maxDepth: 6) == 1 {
-                            let promptText = extractPromptText(under: container, maxDepth: 4) ?? "Unlock Safari Passwords"
-                            return .ready(pid: pid, window: container, ui: container, field: focused, promptText: promptText)
+                        // Say once per sheet why it was left alone (no field contents are logged).
+                        let sheetPID = pid
+                        let shouldLog = stateLock.withLock { st -> Bool in
+                            guard st.lastSkippedPID != sheetPID else { return false }
+                            st.lastSkippedPID = sheetPID
+                            return true
+                        }
+                        if shouldLog {
+                            Log.info("localauth: left \(kind.rawValue) prompt alone (container \(cRole), policy: one password field, no other field except this Mac's user name, no web page)")
                         }
                     }
                 } else {
@@ -751,6 +787,29 @@ final class LocalAuthAutofill: @unchecked Sendable {
         }
         walk(root, depth: maxDepth)
         return count
+    }
+
+    /// The values of editable text fields that are not secure (a user name, a website, a
+    /// note). At most 2 are collected: more than one already fails the policy.
+    private func plainTextFieldValues(under root: AXUIElement, maxDepth: Int) -> [String] {
+        var values: [String] = []
+        func walk(_ el: AXUIElement, depth: Int) {
+            guard depth >= 0, values.count < 2 else { return }
+            let r = role(of: el)
+            let secure = subrole(of: el) == (kAXSecureTextFieldSubrole as String) || r == "AXSecureTextField"
+            if !secure, r == "AXTextField" || r == "AXTextArea" || r == "AXComboBox" {
+                var v: CFTypeRef?
+                AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &v)
+                values.append((v as? String) ?? "")
+                return
+            }
+            for kid in children(of: el) {
+                walk(kid, depth: depth - 1)
+                if values.count >= 2 { return }
+            }
+        }
+        walk(root, depth: maxDepth)
+        return values
     }
 
     private func collectButtons(under root: AXUIElement, maxDepth: Int) -> [AXUIElement] {

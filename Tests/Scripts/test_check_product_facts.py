@@ -74,8 +74,12 @@ class LinkChecks(unittest.TestCase):
         self.assertEqual(check.fetch_status("https://example.com/·")[0], "broken")
 
     def test_unreachable_network_is_an_error_not_a_pass(self):
-        errors, _ = check.run_online(ROOT, FACTS, BUILD, fetch=lambda url: ("unknown", "offline"))
+        def offline_release():
+            raise OSError("offline")
+        errors, warnings = check.run_online(ROOT, FACTS, BUILD, fetch=lambda url: ("unknown", "offline"),
+                                            latest_release=offline_release)  # no real request (CR-040)
         self.assertTrue(any("no link could be checked" in e for e in errors))
+        self.assertTrue(any("could not read the latest release" in w for w in warnings))
 
     def test_repository_is_clean(self):
         self.assertEqual(check.run_offline(ROOT)[2], [])

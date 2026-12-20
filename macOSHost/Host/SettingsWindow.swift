@@ -303,30 +303,19 @@ private struct SettingsDivider: View {
 struct SettingsWindowView: View {
     @ObservedObject var model: PanelModel
     @ObservedObject var state: SettingsWindowState
+    var initialScrollToDriverKit: Bool = false
+    var initialExpandAudioMigration: Bool = false
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedSSHKey = false
     @State private var copiedSSHSock = false
     @State private var copiedDiagnostics = false
+    @State private var showAudioMigrationGuide = false
+    @State private var showAudioDriverAdvanced = false
+    @State private var showClassicDriverAdvanced = false
+    @State private var audioMigrationGuide = AudioMigrationGuide()
+    @State private var confirmHALRemoval = false
 
     private var s: PanelSnapshot { model.snapshot }
-    private var audioNeedsSetup: Bool {
-        s.audioDriver.status != .installed || !s.microphonePermission || (s.speaker && !s.macOutputIsIPad)
-    }
-
-    /// True only when Audio actually needs attention (driver broken/outdated, installed without mic
-    /// permission, or user turned on Mac Sound on iPad). Avoids orange warning dots for MacBook Pro
-    /// users who intentionally skip optional iPad Audio.
-    private var audioNeedsAttention: Bool {
-        switch s.audioDriver.status {
-        case .notLoaded, .outdated:
-            return true
-        case .installed:
-            return !s.microphonePermission || (s.speaker && !s.macOutputIsIPad)
-        case .notInstalled:
-            return s.speaker
-        }
-    }
-
     private func matchesSearch(_ section: SettingsSection) -> Bool {
         let q = state.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return true }
@@ -338,18 +327,30 @@ struct SettingsWindowView: View {
             sidebar
                 .navigationSplitViewColumnWidth(min: 215, ideal: 234, max: 268)
         } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(state.selection.title)
-                        .font(.system(size: 20, weight: .bold))
-                        .padding(.bottom, 2)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(state.selection.title)
+                            .font(.system(size: 20, weight: .bold))
+                            .padding(.bottom, 2)
 
-                    detailContent
+                        detailContent
+                    }
+                    .frame(maxWidth: 640, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .frame(maxWidth: 640, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .onAppear {
+                    if initialExpandAudioMigration {
+                        showAudioMigrationGuide = true
+                    }
+                    if initialScrollToDriverKit {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                            scrollProxy.scrollTo("driverKitAudioCard", anchor: .top)
+                        }
+                    }
+                }
             }
             .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .textBackgroundColor))
             .navigationTitle("WiredDisplay Settings")
@@ -372,8 +373,8 @@ struct SettingsWindowView: View {
                     // Only show compact status in toolbar on non-Overview panes (avoids duplication with Overview Hero).
                     if state.selection != .overview, let battery = s.iPadBatteryLevel {
                         HStack(spacing: 5) {
-                            Image(systemName: batterySymbol(level: battery, charging: s.iPadBatteryCharging))
-                                .foregroundStyle(batteryColor(level: battery, charging: s.iPadBatteryCharging))
+                            Image(systemName: PanelVisuals.batterySymbol(level: battery, charging: s.iPadBatteryCharging))
+                                .foregroundStyle(PanelVisuals.batteryColor(level: battery, charging: s.iPadBatteryCharging))
                             Text("\(battery)%")
                                 .font(.system(size: 12, weight: .medium))
                                 .monospacedDigit()
@@ -420,7 +421,7 @@ struct SettingsWindowView: View {
                     HStack(spacing: 6) {
                         Label(section.title, systemImage: section.symbol)
                         Spacer(minLength: 4)
-                        if section == .audio && audioNeedsAttention {
+                        if section == .audio && s.audioNeedsAttention {
                             Circle()
                                 .fill(Color.orange)
                                 .frame(width: 6.5, height: 6.5)
@@ -463,7 +464,7 @@ struct SettingsWindowView: View {
         VStack(alignment: .leading, spacing: 14) {
             SettingsCard {
                 HStack(spacing: 14) {
-                    Image(nsImage: appIcon(for: s.connectionVisual))
+                    Image(nsImage: PanelVisuals.statusIcon(for: s.connectionVisual))
                         .resizable()
                         .interpolation(.high)
                         .frame(width: 48, height: 48)
@@ -487,9 +488,9 @@ struct SettingsWindowView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if let battery = s.iPadBatteryLevel {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Label("\(battery)%", systemImage: batterySymbol(level: battery, charging: s.iPadBatteryCharging))
+                            Label("\(battery)%", systemImage: PanelVisuals.batterySymbol(level: battery, charging: s.iPadBatteryCharging))
                                 .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(batteryColor(level: battery, charging: s.iPadBatteryCharging))
+                                .foregroundStyle(PanelVisuals.batteryColor(level: battery, charging: s.iPadBatteryCharging))
                             Text(s.iPadBatteryCharging ? "Charging" : "iPad Battery")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
@@ -545,9 +546,9 @@ struct SettingsWindowView: View {
                              okText: "Granted", failText: "Needed for touch, Pencil & keyboard input",
                              button: "Open Settings…", action: model.actions.openAccessibility)
                 SettingsDivider()
-                readinessRow(symbol: "hifispeaker.2", title: "Audio Driver", ok: s.audioDriver.status == .installed,
-                             okText: "Active (“iPad Speaker”)",
-                             failText: s.audioDriver.status == .notLoaded ? "Installed, not active yet" : "Optional — send Mac sound to iPad",
+                readinessRow(symbol: "hifispeaker.2", title: "Audio Driver", ok: s.effectiveAudioDriverReady,
+                             okText: s.audioBackend == .driverKit ? "Active (“iPad Speaker (DriverKit)”)" : "Active (“iPad Speaker”)",
+                             failText: s.audioDriver.status == .notLoaded ? "Installed, not active yet" : "Optional, send Mac sound to iPad",
                              button: "Configure", optional: s.audioDriver.status != .notLoaded, action: { state.navigate(to: .audio) })
                 SettingsDivider()
                 readinessRow(symbol: "camera.aperture", title: "WiredDisplay Camera", ok: cameraIsNativeReady,
@@ -657,7 +658,7 @@ struct SettingsWindowView: View {
                         SettingsDivider()
                         SettingsRow(symbol: "rectangle.split.2x1", title: "Position Relative to Main Display",
                                     subtitle: "Choose which edge of your Mac the cursor crosses to reach the iPad.") {
-                            Picker("", selection: Binding(
+                            Picker("Position Relative to Main Display", selection: Binding(
                                 get: { s.displayPosition ?? .right },
                                 set: { model.actions.setDisplayPosition($0) }
                             )) {
@@ -677,7 +678,7 @@ struct SettingsWindowView: View {
                 SettingsDivider()
                 SettingsRow(symbol: "eye.slash", title: "Hide Floating Controls Button on iPad",
                             subtitle: "Hides the floating circle on the iPad while connected for a completely clean screen. Tap with 4 fingers on the iPad to open Controls anytime.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Hide Floating Controls Button on iPad", isOn: Binding(
                         get: { s.hideIPadControlsButton },
                         set: { model.snapshot.hideIPadControlsButton = $0; model.actions.setHideIPadControlsButton($0) }
                     ))
@@ -720,7 +721,7 @@ struct SettingsWindowView: View {
                             subtitle: s.usbSuperSpeed
                                 ? "Active on USB 3 / Thunderbolt for maximum clarity in fast motion."
                                 : "Applies automatically when connected over USB 3 / Thunderbolt (≥ 5 Gb/s).") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Pro Bitrate (200 Mb/s)", isOn: Binding(
                         get: { s.proBitrate },
                         set: { model.snapshot.proBitrate = $0; model.actions.setProBitrate($0) }
                     ))
@@ -732,7 +733,7 @@ struct SettingsWindowView: View {
 
                 SettingsRow(symbol: "paintpalette", title: "Wide Color (Display P3)",
                             subtitle: "Matches your iPad’s Display P3 color gamut for photo & video work.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Wide Color (Display P3)", isOn: Binding(
                         get: { s.displayP3 },
                         set: { model.snapshot.displayP3 = $0; model.actions.setDisplayP3($0) }
                     ))
@@ -744,7 +745,7 @@ struct SettingsWindowView: View {
 
                 SettingsRow(symbol: "gauge.with.dots.needle.67percent", title: "Match iPad Refresh Rate (ProMotion)",
                             subtitle: "Streams up to 120 Hz on ProMotion iPad Pro models.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Match iPad Refresh Rate (ProMotion)", isOn: Binding(
                         get: { s.matchRefresh },
                         set: { model.snapshot.matchRefresh = $0; model.actions.setMatchRefresh($0) }
                     ))
@@ -764,7 +765,7 @@ struct SettingsWindowView: View {
                     SettingsDivider()
                     SettingsRow(symbol: "wifi.exclamationmark", tint: .orange,
                                 title: "Wi-Fi Chroma Limit",
-                                subtitle: "Ultra 4:4:4 steps down to 4:2:0 over Wi-Fi. Plug in USB-C for full 4:4:4.") {
+                                subtitle: "4:4:4 presets use 4:2:0 over Wi-Fi. Plug in USB-C for full 4:4:4.") {
                         EmptyView()
                     }
                 }
@@ -807,14 +808,14 @@ struct SettingsWindowView: View {
 
     private var audioPane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if audioNeedsSetup {
+            if s.audioNeedsSetup {
                 SettingsCard(title: "Quick Audio Setup (3 Steps)") {
                     audioStepRow(
                         step: 1,
-                        done: s.audioDriver.status == .installed,
-                        title: s.audioDriver.status == .installed ? "Audio driver installed" : "Install the Audio Driver",
+                        done: s.effectiveAudioDriverReady,
+                        title: s.effectiveAudioDriverReady ? "Audio driver ready" : "Install the Audio Driver",
                         detail: s.audioDriver.status == .notLoaded
-                            ? "Driver isn’t active yet. Click Repair to clear quarantine and reload Core Audio."
+                            ? "Driver isn’t active yet. Click Repair to reload macOS audio."
                             : "Adds “iPad Speaker” and “iPad Microphone” to macOS Sound settings.",
                         button: s.audioDriver.status == .notLoaded ? "Repair Driver…" : "Install Driver…",
                         action: model.actions.installAudioDriver
@@ -823,8 +824,8 @@ struct SettingsWindowView: View {
                     audioStepRow(
                         step: 2,
                         done: s.microphonePermission,
-                        title: s.microphonePermission ? "Microphone permission allowed" : "Allow Microphone Access",
-                        detail: "macOS needs Microphone permission to read the virtual speaker loopback (re-enable after app updates).",
+                        title: s.microphonePermission ? "Mac Microphone permission allowed" : "Allow Mac Microphone Permission",
+                        detail: "macOS requires Mac Microphone permission to route Mac sound to your iPad. Your display works without it, and your iPad microphone stays off unless you turn it on.",
                         button: "Allow Microphone…",
                         action: model.actions.allowMicrophone
                     )
@@ -833,25 +834,39 @@ struct SettingsWindowView: View {
                         step: 3,
                         done: s.speaker && s.macOutputIsIPad,
                         title: (s.speaker && s.macOutputIsIPad)
-                            ? "Playing Mac sound on iPad"
+                            ? (s.bothSpeakers ? "Playing on Mac and iPad" : "Playing Mac sound on iPad")
                             : (s.speaker ? "Switch Mac output to “iPad Speaker”" : "Turn on “Mac Sound on iPad” on your iPad"),
-                        detail: s.speaker
-                            ? "One click routes all Mac sound straight to your iPad."
-                            : "On your iPad, tap Controls › Audio › turn on Mac Sound on iPad.",
-                        button: s.speaker ? "Switch to iPad Speaker" : nil,
-                        action: s.speaker ? model.actions.switchOutputToIPad : nil
+                        detail: (s.speaker && s.macOutputIsIPad)
+                            ? (s.bothSpeakers ? "Sound is playing on both your Mac and iPad." : "Mac sound is playing on your iPad.")
+                            : (s.speaker
+                                ? "Sound is currently on your Mac. One click sends Mac sound to your iPad."
+                                : "Sound is currently on your Mac. On your iPad, open Controls › Audio and turn on Mac Sound on iPad."),
+                        button: (s.speaker && !s.macOutputIsIPad) ? "Switch to iPad Speaker" : nil,
+                        action: (s.speaker && !s.macOutputIsIPad) ? model.actions.switchOutputToIPad : nil
                     )
                 }
             }
 
             SettingsCard(title: "iPad Audio Stream",
                          footer: "Turn Mac Sound or iPad Microphone on/off from the WiredDisplay app on your iPad (Controls › Audio).") {
-                SettingsRow(symbol: "speaker.wave.2", title: "Mac Sound on iPad", subtitle: "Output device “iPad Speaker”") {
-                    statusPill(on: s.speaker, onLabel: "On", offLabel: "Off")
+                SettingsRow(
+                    symbol: "speaker.wave.2",
+                    title: "Mac Sound on iPad",
+                    subtitle: s.macSoundActive
+                        ? "Playing Mac sound on your iPad (“iPad Speaker”)"
+                        : "Sound is on your Mac. Turn on in iPad Controls › Audio."
+                ) {
+                    statusPill(on: s.macSoundActive, onLabel: "iPad", offLabel: "Mac")
                 }
                 SettingsDivider()
-                SettingsRow(symbol: "mic", title: "iPad Microphone", subtitle: "Input device “iPad Microphone”") {
-                    statusPill(on: s.microphone, onLabel: "On", offLabel: "Off")
+                SettingsRow(
+                    symbol: "mic",
+                    title: "iPad Microphone",
+                    subtitle: s.iPadMicrophoneActive
+                        ? "Using your iPad as Mac input (“iPad Microphone”)"
+                        : "Off. Separate from Mac Microphone permission."
+                ) {
+                    statusPill(on: s.iPadMicrophoneActive, onLabel: "On", offLabel: "Off")
                 }
             }
 
@@ -860,7 +875,7 @@ struct SettingsWindowView: View {
                             subtitle: s.microphone
                                 ? "Paused while the iPad microphone is active to prevent echo."
                                 : "Combines Mac and iPad speakers with hardware-tuned placement DSP.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Play on Mac Speakers Too", isOn: Binding(
                         get: { s.bothSpeakers },
                         set: { model.snapshot.bothSpeakers = $0; model.actions.setBothSpeakers($0) }
                     ))
@@ -873,8 +888,20 @@ struct SettingsWindowView: View {
                     AcousticPlacementMap(
                         placement: Binding(
                             get: { s.bothSpeakersPlacement },
-                            set: { model.snapshot.bothSpeakersPlacement = $0; model.actions.setBothSpeakersPlacement($0) }
+                            set: {
+                                model.snapshot.bothSpeakersFollowDisplay = false
+                                model.snapshot.bothSpeakersPlacement = $0
+                                model.actions.setBothSpeakersPlacement($0)
+                            }
                         ),
+                        followDisplay: Binding(
+                            get: { s.bothSpeakersFollowDisplay },
+                            set: {
+                                model.snapshot.bothSpeakersFollowDisplay = $0
+                                model.actions.setBothSpeakersFollowDisplay($0)
+                            }
+                        ),
+                        displayPosition: s.displayPosition,
                         canTest: s.speaker,
                         onPlayTest: model.actions.playStereoTest,
                         compact: false
@@ -924,8 +951,13 @@ struct SettingsWindowView: View {
                         }
                         Slider(value: Binding(
                             get: { s.bothSpeakersBalance },
-                            set: { model.snapshot.bothSpeakersBalance = $0; model.actions.setBothSpeakersBalance($0) }
-                        ), in: 0...1.5)
+                            set: { value in
+                                // Same limit and 5 % steps as the host stores (B05b-04).
+                                let stepped = (value / 0.05).rounded() * 0.05
+                                model.snapshot.bothSpeakersBalance = stepped
+                                model.actions.setBothSpeakersBalance(stepped)
+                            }
+                        ), in: 0...HostController.maxBothSpeakersBalance)
                     }
                 }
             }
@@ -933,7 +965,7 @@ struct SettingsWindowView: View {
             SettingsCard(title: "Headphones & Audio Driver") {
                 SettingsRow(symbol: "airpodspro", title: "Switch to Headphones Automatically",
                             subtitle: "Moves sound to AirPods or wired headphones when connected, and back to iPad when removed.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Switch to Headphones Automatically", isOn: Binding(
                         get: { s.autoSwitchAudio },
                         set: { model.snapshot.autoSwitchAudio = $0; model.actions.setAutoSwitchAudio($0) }
                     ))
@@ -944,7 +976,7 @@ struct SettingsWindowView: View {
                     SettingsDivider()
                     SettingsRow(symbol: "mic.badge.plus", title: "Use Headphone Microphone Too",
                                 subtitle: "Turn off to keep the iPad microphone and preserve full AirPods stereo quality.") {
-                        Toggle("", isOn: Binding(
+                        Toggle("Use Headphone Microphone Too", isOn: Binding(
                             get: { s.autoSwitchMicrophone },
                             set: { model.snapshot.autoSwitchMicrophone = $0; model.actions.setAutoSwitchMicrophone($0) }
                         ))
@@ -953,44 +985,353 @@ struct SettingsWindowView: View {
                     }
                 }
                 SettingsDivider()
-                VStack(alignment: .leading, spacing: 10) {
-                    SettingsRow(symbol: "waveform",
-                                tint: s.audioDriver.status == .installed ? .green : .orange,
-                                title: "Virtual Audio Driver",
-                                subtitle: audioDriverLabel) {
-                        statusPill(
-                            on: s.audioDriver.status == .installed,
-                            onLabel: "Active",
-                            offLabel: s.audioDriver.status == .notInstalled ? "Not Installed" : "Needs Repair"
-                        )
-                    }
+                classicAudioDriverSection
+            }
+            if s.audioExtensionBundled || s.audioExtensionStatus != .notInstalled {
+                driverKitAudioSettingsCard
+                    .id("driverKitAudioCard")
+            }
+        }
+    }
+
+    private var classicAudioDriverSection: some View {
+        let newActive = s.audioBackend == .driverKit && s.audioExtensionStatus.isReady
+        let classicInUse = s.audioDriver.status == .installed && !newActive
+        let classicStandby = s.audioDriver.status == .installed && newActive
+        return VStack(alignment: .leading, spacing: 10) {
+            SettingsRow(
+                symbol: "waveform",
+                tint: classicInUse ? .green : (classicStandby ? .secondary : .orange),
+                title: "Classic Audio Driver",
+                subtitle: classicStandby ? "Installed · not in use" : audioDriverLabel
+            ) {
+                if s.audioDriver.status != .installed {
+                    Button(s.audioDriver.status == .outdated ? "Update…" : "Install / Repair…",
+                           action: model.actions.installAudioDriver)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                } else {
+                    statusPill(on: classicInUse, onLabel: "Active", offLabel: "Installed")
+                }
+            }
+            DisclosureGroup("Advanced", isExpanded: $showClassicDriverAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        if s.audioDriver.status != .installed {
-                            Button(s.audioDriver.status == .outdated ? "Update…" : "Install / Repair…",
-                                   action: model.actions.installAudioDriver)
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.regular)
-                        } else {
-                            Button("Reinstall…", action: model.actions.installAudioDriver)
-                                .buttonStyle(.bordered)
-                                .controlSize(.regular)
-                        }
-                        Button("Re-check", action: model.actions.recheckAudioDriver)
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
+                        Spacer()
                         Button("Sound Settings…", action: model.actions.openSoundSettings)
                             .buttonStyle(.bordered)
-                            .controlSize(.regular)
-                        Spacer()
-                        if s.audioDriver.status != .notInstalled {
+                            .controlSize(.small)
+                        Button("Re-check", action: model.actions.recheckAudioDriver)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        if s.audioDriver.status == .installed {
+                            Button("Reinstall…", action: model.actions.installAudioDriver)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        if s.audioDriver.status != .notInstalled && !s.audioExtensionBundled {
                             Button("Uninstall…", role: .destructive, action: model.actions.uninstallAudioDriver)
                                 .buttonStyle(.bordered)
-                                .controlSize(.regular)
+                                .controlSize(.small)
                         }
+                    }
+                    if s.audioDriver.status != .notInstalled && s.audioExtensionBundled {
+                        Text("To remove Classic audio, use Switch & Remove Classic Driver below.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 40)
+        }
+    }
+
+    private var driverKitAudioSettingsCard: some View {
+        let p = AudioDriverKitPresentation.make(
+            status: s.audioExtensionStatus,
+            activeBackend: s.audioBackend,
+            isBundledInApp: s.audioExtensionBundled,
+            isInApplicationsFolder: s.audioExtensionInApplications,
+            microphoneAllowed: s.microphonePermission,
+            activeAudioSession: s.audioExtensionActiveSession
+        )
+        return SettingsCard(title: "New Audio Driver (Optional)") {
+            VStack(alignment: .leading, spacing: 10) {
+                SettingsRow(
+                    symbol: p.isReady ? "waveform.circle.fill" : "waveform.circle",
+                    tint: p.isReady ? .green : (p.isAttention ? .orange : .secondary),
+                    title: p.title,
+                    subtitle: p.detail
+                ) {
+                    if let actionTitle = p.primaryActionTitle {
+                        Button(actionTitle) {
+                            switch p.primaryAction {
+                            case .enableDriverKit: model.actions.enableAudioDriverKit()
+                            case .useDriverKit: model.actions.setAudioBackend(.driverKit)
+                            case .openSystemSettings: model.actions.openDriverExtensionsSettings()
+                            case .recheck: model.actions.recheckAudioDriverKit()
+                            case .none: break
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(p.primaryAction == .useDriverKit && !p.canSelectDriverKit)
+                    } else {
+                        statusPill(on: p.isReady, onLabel: p.badge, offLabel: p.badge)
+                    }
+                }
+                if let locationNotice = p.locationNotice {
+                    Label {
+                        Text(locationNotice)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "folder.badge.questionmark").foregroundStyle(.orange)
                     }
                     .padding(.leading, 40)
                 }
+                if let micNotice = p.microphoneNotice {
+                    Label {
+                        Text(micNotice)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "mic.slash").foregroundStyle(.orange)
+                    }
+                    .padding(.leading, 40)
+                }
+                if let switchNote = s.audioBackendSwitchNote, !switchNote.isEmpty {
+                    Label {
+                        Text(switchNote)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "info.circle").foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 40)
+                }
+                if p.isReady && s.audioDriver.status != .notInstalled {
+                    SettingsDivider()
+                    halMigrationDisclosure
+                }
+                SettingsDivider()
+                DisclosureGroup("Advanced", isExpanded: $showAudioDriverAdvanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if p.isReady {
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Active Driver")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text("Classic uses the Core Audio plug-in; New uses Apple DriverKit.")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Picker("Active Driver", selection: Binding(
+                                    get: { s.audioBackend },
+                                    set: { model.actions.setAudioBackend($0) }
+                                )) {
+                                    Text("Classic").tag(AudioDriverBackend.hal)
+                                    Text("New (Optional)").tag(AudioDriverBackend.driverKit)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 210)
+                                .disabled(!p.canSelectDriverKit)
+                            }
+                        }
+                        if let manualPath = p.manualSettingsPath {
+                            Text("Manual path: \(manualPath)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Button("Re-check", action: model.actions.recheckAudioDriverKit)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            if p.canDeactivate {
+                                Button("Disable…", role: .destructive, action: model.actions.disableAudioDriverKit)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 40)
             }
+        }
+        .alert(AudioMigrationGuide.halRemovalConfirmationTitle, isPresented: $confirmHALRemoval) {
+            Button("Keep Both (Cancel)", role: .cancel) {}
+            Button("Remove Classic Driver…", role: .destructive) {
+                model.actions.uninstallClassicHALConfirmed(audioMigrationGuide)
+            }
+        } message: {
+            Text(AudioMigrationGuide.halRemovalConfirmationMessage)
+        }
+    }
+
+    private var halMigrationDisclosure: some View {
+        let eval = audioMigrationGuide.evaluate(
+            halInstalled: s.audioDriver.status != .notInstalled,
+            driverKitStatus: s.audioExtensionStatus,
+            activeBackend: s.audioBackend,
+            activeAudioSession: s.audioExtensionActiveSession
+        )
+        let step1Done = eval.step1DriverKitReady && s.audioBackend == .driverKit
+        let currentStep: Int = {
+            if !step1Done { return 1 }
+            if !eval.step2PlaybackVerified { return 2 }
+            if !eval.step3MicrophoneDone { return 3 }
+            return 4
+        }()
+        return VStack(alignment: .leading, spacing: 10) {
+            SettingsRow(
+                symbol: "arrow.triangle.2.circlepath",
+                tint: .accentColor,
+                title: "Switch & Remove Classic Driver",
+                subtitle: "Step-by-step check before removing the Classic audio driver."
+            ) {
+                Button(showAudioMigrationGuide ? "Hide Guide" : "Open Guide") {
+                    showAudioMigrationGuide.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+            }
+            if showAudioMigrationGuide {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Step \(currentStep) of 4")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    if step1Done {
+                        completedMigrationStepRow("Using New audio driver")
+                    } else {
+                        activeMigrationStepRow(
+                            step: 1,
+                            title: "Switch to New audio driver",
+                            detail: "Route Mac sound through the new driver before testing."
+                        ) {
+                            Button("Use New Driver") {
+                                model.actions.setAudioBackend(.driverKit)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if currentStep > 2 {
+                        completedMigrationStepRow("iPad Speaker tested")
+                    } else if currentStep == 2 {
+                        activeMigrationStepRow(
+                            step: 2,
+                            title: "Test iPad Speaker",
+                            detail: "Play audio on your Mac and confirm it comes through your iPad cleanly."
+                        ) {
+                            Button("Sound Works") {
+                                audioMigrationGuide.playbackVerified = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if currentStep > 3 {
+                        completedMigrationStepRow(
+                            eval.step3MicrophoneSkipped ? "iPad Microphone skipped" : "iPad Microphone tested"
+                        )
+                    } else if currentStep == 3 {
+                        activeMigrationStepRow(
+                            step: 3,
+                            title: "Test iPad Microphone (Optional)",
+                            detail: "Test in a call or recording app, or skip if you do not use the iPad microphone."
+                        ) {
+                            HStack(spacing: 6) {
+                                Button("Skip") {
+                                    audioMigrationGuide.microphone = .skipped
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button("Mic Works") {
+                                    audioMigrationGuide.microphone = .verified
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    if currentStep == 4 {
+                        activeMigrationStepRow(
+                            step: 4,
+                            title: "Remove Classic driver (Optional)",
+                            detail: AudioMigrationGuide.coexistenceNote
+                        ) {
+                            HStack(spacing: 6) {
+                                Button("Keep Both") {
+                                    showAudioMigrationGuide = false
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button("Remove Classic…", role: .destructive) {
+                                    audioMigrationGuide.coexistenceAcknowledged = true
+                                    confirmHALRemoval = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(s.audioExtensionActiveSession)
+                            }
+                        }
+                        if s.audioExtensionActiveSession {
+                            Text("Pause active audio or calls before removing the Classic driver.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.leading, 40)
+            }
+        }
+    }
+
+    private func completedMigrationStepRow(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.green)
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func activeMigrationStepRow<Trailing: View>(
+        step: Int,
+        title: String,
+        detail: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "\(step).circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            trailing()
         }
     }
 
@@ -1043,7 +1384,7 @@ struct SettingsWindowView: View {
             SettingsCard(title: "Touch, Apple Pencil & Keyboard") {
                 SettingsRow(symbol: "hand.point.up.left", title: "Allow iPad Input",
                             subtitle: "Control your Mac with touch, Apple Pencil, and Magic Keyboard.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Allow iPad Input", isOn: Binding(
                         get: { s.inputEnabled },
                         set: { model.snapshot.inputEnabled = $0; model.actions.setInput($0) }
                     ))
@@ -1064,7 +1405,7 @@ struct SettingsWindowView: View {
             SettingsCard(title: "Cursor & Clipboard") {
                 SettingsRow(symbol: "cursorarrow", title: "Low-Latency Local Cursor",
                             subtitle: "Draws the cursor locally on the iPad for instant tracking.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Low-Latency Local Cursor", isOn: Binding(
                         get: { s.localCursor },
                         set: { model.snapshot.localCursor = $0; model.actions.setLocalCursor($0) }
                     ))
@@ -1072,9 +1413,19 @@ struct SettingsWindowView: View {
                     .toggleStyle(.switch)
                 }
                 SettingsDivider()
+                SettingsRow(symbol: "rectangle.inset.filled.and.cursorarrow", title: "Mac Hot Corners (Optional)",
+                            subtitle: "Trigger Mac Hot Corners with an iPad mouse or trackpad in fullscreen. Works best with Guided Access so iPadOS edge gestures don't interfere.") {
+                    Toggle("Mac Hot Corners (Optional)", isOn: Binding(
+                        get: { s.macHotCornersEnabled },
+                        set: { model.snapshot.macHotCornersEnabled = $0; model.actions.setMacHotCorners($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
+                SettingsDivider()
                 SettingsRow(symbol: "doc.on.clipboard", title: "2-Way Shared Clipboard",
                             subtitle: "Syncs copied text between Mac and iPad (automatically skips password managers).") {
-                    Toggle("", isOn: Binding(
+                    Toggle("2-Way Shared Clipboard", isOn: Binding(
                         get: { s.clipboardSyncEnabled },
                         set: { model.snapshot.clipboardSyncEnabled = $0; model.actions.setClipboardSync($0) }
                     ))
@@ -1088,7 +1439,9 @@ struct SettingsWindowView: View {
     // MARK: 5. Camera
 
     private var cameraIsNativeReady: Bool {
-        s.cameraAvailability == .ready(deviceName: "WiredDisplay Camera")
+        // Any ready camera counts; the device name is not a contract (B05b-06).
+        if case .ready = s.cameraAvailability { return true }
+        return false
     }
 
     private var cameraPane: some View {
@@ -1100,7 +1453,7 @@ struct SettingsWindowView: View {
                                 : (s.cameraEnabled && s.cameraFPS > 0
                                     ? "Streaming at \(s.cameraFPS) fps."
                                     : "Use your iPad camera in Zoom, Meet, or FaceTime via WiredDisplay Camera.")) {
-                    Toggle("", isOn: Binding(
+                    Toggle("Use iPad as Mac Camera", isOn: Binding(
                         get: { s.cameraEnabled },
                         set: { model.snapshot.cameraEnabled = $0; model.actions.setCamera($0, s.cameraCenterStage) }
                     ))
@@ -1111,7 +1464,7 @@ struct SettingsWindowView: View {
                 SettingsDivider()
                 SettingsRow(symbol: "person.crop.rectangle", title: "Center Stage",
                             subtitle: "Automatically keeps you framed while moving.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Center Stage", isOn: Binding(
                         get: { s.cameraCenterStage },
                         set: { model.snapshot.cameraCenterStage = $0; model.actions.setCamera(s.cameraEnabled, $0) }
                     ))
@@ -1222,24 +1575,26 @@ struct SettingsWindowView: View {
                         EmptyView()
                     }
                 }
+                if s.touchID.sudoModule || s.touchID.lockScreenPlugin { // B05b-08: only with Touch ID installed
                 SettingsDivider()
                 SettingsRow(symbol: "wifi", title: "Allow Approvals Over Encrypted Wi-Fi",
                             subtitle: s.pamAllowWiFi
                                 ? "Works over both USB-C and encrypted local Wi-Fi."
                                 : "Requires a USB-C cable for sudo, Lock Screen, and admin dialogs.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Allow Approvals Over Encrypted Wi-Fi", isOn: Binding(
                         get: { s.pamAllowWiFi },
                         set: { model.snapshot.pamAllowWiFi = $0; model.actions.setPamAllowWiFi($0) }
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }
+                }
             }
 
             SettingsCard(title: "Privacy, Settings & Passwords Autofill (Opt-In)") {
                 SettingsRow(symbol: "key.viewfinder", title: "Auto-Fill Apple Password Sheets",
                             subtitle: "Unlock Privacy & Security, Users & Groups, Apple Passwords, and Safari Passwords with iPad Touch ID.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Auto-Fill Apple Password Sheets", isOn: Binding(
                         get: { s.localAuthAutofillEnabled },
                         set: { model.snapshot.localAuthAutofillEnabled = $0; model.actions.setLocalAuthAutofill($0) }
                     ))
@@ -1288,7 +1643,7 @@ struct SettingsWindowView: View {
             SettingsCard(title: "Touch ID SSH Agent") {
                 SettingsRow(symbol: "terminal", title: "Enable Touch ID SSH Agent",
                             subtitle: "Approve ssh, git push, and git commit -S directly on your iPad.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Enable Touch ID SSH Agent", isOn: Binding(
                         get: { s.sshAgentEnabled },
                         set: { model.snapshot.sshAgentEnabled = $0; model.actions.setSSHAgent($0) }
                     ))
@@ -1378,7 +1733,7 @@ struct SettingsWindowView: View {
                             subtitle: s.loginNeedsApproval
                                 ? "Needs approval in System Settings › General › Login Items & Extensions."
                                 : "Opens automatically in the menu bar every time you turn on your Mac.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Launch at Login", isOn: Binding(
                         get: { s.openAtLogin },
                         set: { model.snapshot.openAtLogin = $0; model.actions.setOpenAtLogin($0) }
                     ))
@@ -1388,7 +1743,7 @@ struct SettingsWindowView: View {
                 SettingsDivider()
                 SettingsRow(symbol: "sun.horizon", title: "Keep Display Awake While Streaming",
                             subtitle: "Prevents your Mac screen from dimming during an active session.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Keep Display Awake While Streaming", isOn: Binding(
                         get: { s.keepDisplayAwake },
                         set: { model.snapshot.keepDisplayAwake = $0; model.actions.setKeepDisplayAwake($0) }
                     ))
@@ -1398,7 +1753,7 @@ struct SettingsWindowView: View {
                 SettingsDivider()
                 SettingsRow(symbol: "moon.zzz", title: "Keep Mac Awake While Streaming",
                             subtitle: "Prevents idle sleep while your iPad is connected.") {
-                    Toggle("", isOn: Binding(
+                    Toggle("Keep Mac Awake While Streaming", isOn: Binding(
                         get: { s.keepMacAwake },
                         set: { model.snapshot.keepMacAwake = $0; model.actions.setKeepMacAwake($0) }
                     ))
@@ -1418,6 +1773,18 @@ struct SettingsWindowView: View {
                         set: { model.snapshot.transportMode = $0; model.actions.setTransportMode($0) }
                     ))
                 }
+                if s.transportMode.allowsWiFi {
+                    SettingsDivider()
+                    SettingsRow(symbol: "wifi.circle", title: "Auto-upgrade to Direct Wi-Fi",
+                                subtitle: "Switch from router Wi-Fi to peer-to-peer AWDL when available. Turn off on stable 5/6 GHz routers if AWDL causes drops.") {
+                        Toggle("Auto-upgrade to Direct Wi-Fi", isOn: Binding(
+                            get: { s.autoUpgradeDirectWiFi },
+                            set: { model.snapshot.autoUpgradeDirectWiFi = $0; model.actions.setAutoUpgradeDirectWiFi($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                    }
+                }
                 if let code = s.connectionCode {
                     SettingsDivider()
                     SettingsRow(symbol: "lock.shield", title: "Security Code (SAS)",
@@ -1431,11 +1798,16 @@ struct SettingsWindowView: View {
                                 subtitle: "No paired devices yet. Plug in an iPad over USB-C to pair.") { EmptyView() }
                 } else {
                     ForEach(s.paired) { device in
-                        SettingsRow(symbol: "ipad.landscape", title: device.name, subtitle: device.detail) { EmptyView() }
+                        SettingsRow(symbol: "ipad.landscape", title: device.name, subtitle: device.detail) {
+                            Button("Forget…", role: .destructive) { model.actions.forgetPeer(device.fingerprint) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(device.fingerprint.isEmpty)
+                        }
                     }
                     HStack {
                         Spacer()
-                        Button("Forget Paired Devices", role: .destructive, action: model.actions.forgetPaired)
+                        Button("Forget All Paired Devices…", role: .destructive, action: model.actions.forgetPaired)
                             .buttonStyle(.bordered)
                             .controlSize(.regular)
                     }
@@ -1459,7 +1831,7 @@ struct SettingsWindowView: View {
         VStack(alignment: .leading, spacing: 16) {
             SettingsCard {
                 VStack(spacing: 12) {
-                    Image(nsImage: NSApp?.applicationIconImage ?? appIcon(for: .connected))
+                    Image(nsImage: NSApp?.applicationIconImage ?? PanelVisuals.statusIcon(for: .connected))
                         .resizable()
                         .interpolation(.high)
                         .frame(width: 68, height: 68)
@@ -1560,7 +1932,7 @@ struct SettingsWindowView: View {
                         Text("Check for updates automatically")
                             .font(.system(size: 13, weight: .medium))
                         Spacer()
-                        Toggle("", isOn: Binding(
+                        Toggle("Check for updates automatically", isOn: Binding(
                             get: { s.updateCheckEnabled },
                             set: { model.snapshot.updateCheckEnabled = $0; model.actions.setUpdateCheck($0) }
                         ))
@@ -1695,34 +2067,34 @@ struct SettingsWindowView: View {
     /// Keep in sync with `WhatsNewSheet` in iPad `ClientUI.swift` on every release.
     private static let whatsNewItems: [WhatsNewItem] = [
         WhatsNewItem(
-            id: "in-app-update",
-            symbol: "arrow.down.circle",
-            title: "In-App Mac Updates",
-            detail: "Check for, download, and install new Mac releases directly from About settings."
+            id: "scaling",
+            symbol: "sparkles.rectangle.stack",
+            title: "Sharper Display Sizes",
+            detail: "Five Sidecar-style sizes, with exact 1:1 pixels on iPad Pro 13-inch and 11-inch iPads."
         ),
         WhatsNewItem(
-            id: "camera",
-            symbol: "camera.aperture",
-            title: "Native WiredDisplay Camera",
-            detail: "Built-in macOS Camera Extension works directly in FaceTime, Zoom, and Google Meet with no third-party software."
-        ),
-        WhatsNewItem(
-            id: "clean-display",
-            symbol: "eye.slash",
-            title: "Clean Display Mode & 4-Finger Tap",
-            detail: "Hide the floating iPad Controls button from Display settings and tap anywhere with 4 fingers to open or close Controls."
+            id: "setup",
+            symbol: "checklist",
+            title: "Easier First Setup",
+            detail: "A two-step Mac setup, live readiness for the first frame, and clearer Mac and iPad sound choices."
         ),
         WhatsNewItem(
             id: "audio",
             symbol: "speaker.wave.2",
-            title: "Signed Audio Installer & Both Speakers",
-            detail: "Install the virtual audio driver via macOS Installer.app and play synchronized sound on Mac and iPad speakers together."
+            title: "Smoother Sound",
+            detail: "Both Speakers keeps its own sync for USB-C and Wi-Fi, with fewer dropouts and a cleaner crossover."
         ),
         WhatsNewItem(
-            id: "reliability",
+            id: "auth",
+            symbol: "touchid",
+            title: "Touch ID & Face ID",
+            detail: "Auto-Fill keeps working after you unlock with the iPad, prompts show which app asks, and background tasks no longer prompt."
+        ),
+        WhatsNewItem(
+            id: "privacy",
             symbol: "checkmark.shield",
-            title: "Keychain & Installer Reliability",
-            detail: "Pairing keys in the Data Protection Keychain, with no password prompts after updates, and reliable Touch ID in Installer.app."
+            title: "Privacy & Reliability",
+            detail: "Shared Clipboard starts off for new installs, the iPad camera and microphone stay with one Mac, and a stalled stream recovers by itself."
         )
     ]
 
@@ -1748,32 +2120,6 @@ struct SettingsWindowView: View {
         .background(Capsule().fill(on ? Color.green.opacity(0.14) : Color.primary.opacity(0.06)))
         .fixedSize()
     }
-
-    private func appIcon(for visual: PanelSnapshot.ConnectionVisualState) -> NSImage {
-        let name: String = switch visual {
-        case .connected: "StatusIcon-Connected"
-        case .waiting: "StatusIcon-Waiting"
-        case .disconnected: "StatusIcon-NoConnection"
-        }
-        return Bundle.main.url(forResource: name, withExtension: "png").flatMap { NSImage(contentsOf: $0) }
-            ?? NSApp?.applicationIconImage ?? NSImage()
-    }
-
-    private func batterySymbol(level: Int, charging: Bool) -> String {
-        if charging { return "battery.100percent.bolt" }
-        switch level {
-        case ..<15: return "battery.0percent"
-        case ..<35: return "battery.25percent"
-        case ..<65: return "battery.50percent"
-        case ..<90: return "battery.75percent"
-        default: return "battery.100percent"
-        }
-    }
-
-    private func batteryColor(level: Int, charging: Bool) -> Color {
-        if charging { return .green }
-        return level <= 20 ? .orange : .primary
-    }
 }
 
 /// Visual 4-card Display Space selector modeled after macOS System Settings › Displays
@@ -1787,6 +2133,11 @@ private struct DisplaySpaceVisualPicker: View {
     @State private var hovered: VirtualDisplayController.Space?
     @State private var pulse = false
 
+    private func playPulse() {
+        guard !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 0.9).repeatCount(3, autoreverses: true)) { pulse.toggle() }
+    }
+
     private struct Spec {
         let space: VirtualDisplayController.Space
         let caption: String
@@ -1798,15 +2149,19 @@ private struct DisplaySpaceVisualPicker: View {
     }
 
     private static let specs: [Spec] = [
-        Spec(space: .larger, caption: "Larger Text", windowScale: 0.88, lineCount: 2,
+        Spec(space: .largest, caption: "Largest Text", windowScale: 0.94, lineCount: 2,
+             symbol: "textformat.size",
+             headline: "Largest Text · Maximum legibility",
+             description: "Enlarges macOS text and controls (~0.75×) for effortless reading on compact iPads, while encoding fewer pixels for lower latency."),
+        Spec(space: .larger, caption: "Larger Text", windowScale: 0.84, lineCount: 2,
              symbol: "textformat.size.larger",
              headline: "Larger Text · Easier to read",
-             description: "Scales macOS text and controls larger for comfortable reading from further away, using sharp anti-ringing GPU upscaling."),
-        Spec(space: .native, caption: "Default", windowScale: 0.74, lineCount: 3,
+             description: "Scales macOS text and controls larger (~0.86×), aligning 1:1 with physical pixels when iPadOS Display Zoom is set to More Space."),
+        Spec(space: .native, caption: "Default", windowScale: 0.72, lineCount: 3,
              symbol: "sparkles.rectangle.stack",
              headline: "Default · Native 1:1 Retina",
              description: "Matches your iPad’s native Retina pixel density 1:1 for the sharpest possible text, icons, and fine UI details."),
-        Spec(space: .more, caption: "More Space", windowScale: 0.62, lineCount: 4,
+        Spec(space: .more, caption: "More Space", windowScale: 0.60, lineCount: 4,
              symbol: "rectangle.split.2x1",
              headline: "More Space · Expanded workspace",
              description: "Fits more windows, toolbars, and timelines on screen using area-filtered downscaling so smaller text remains crisp."),
@@ -1817,12 +2172,12 @@ private struct DisplaySpaceVisualPicker: View {
     ]
 
     private var selectedSpec: Spec {
-        Self.specs.first(where: { $0.space == selection }) ?? Self.specs[1]
+        Self.specs.first(where: { $0.space == selection }) ?? Self.specs[2]
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 ForEach(Self.specs, id: \.space) { spec in
                     let isSelected = selection == spec.space
                     let isHovered = hovered == spec.space
@@ -1861,15 +2216,15 @@ private struct DisplaySpaceVisualPicker: View {
                                             Spacer()
                                         }
                                         ForEach(0..<spec.lineCount, id: \.self) { idx in
-                                            let baseW = idx == 0 ? 44 * spec.windowScale : (idx.isMultiple(of: 2) ? 68 * spec.windowScale : 54 * spec.windowScale)
+                                            let baseW = idx == 0 ? 28 * spec.windowScale : (idx.isMultiple(of: 2) ? 42 * spec.windowScale : 34 * spec.windowScale)
                                             let animW = (!reduceMotion && active && idx == spec.lineCount - 1) ? (pulse ? baseW : baseW * 0.65) : baseW
                                             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                                                 .fill(idx == 0 && isSelected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(idx == 0 ? 0.36 : 0.18))
                                                 .frame(width: animW, height: max(2.2, 4.6 * spec.windowScale))
                                         }
                                     }
-                                    .padding(6)
-                                    .frame(width: 96 * spec.windowScale, alignment: .leading)
+                                    .padding(5)
+                                    .frame(width: 60 * spec.windowScale, alignment: .leading)
                                     .background(
                                         RoundedRectangle(cornerRadius: 5, style: .continuous)
                                             .fill(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color.white)
@@ -1897,7 +2252,9 @@ private struct DisplaySpaceVisualPicker: View {
                             )
 
                             Text(spec.space.title)
-                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                                 .foregroundStyle(isSelected ? Color.accentColor : .primary)
                         }
                         .padding(6)
@@ -1926,12 +2283,10 @@ private struct DisplaySpaceVisualPicker: View {
             )
             .id(selection)
         }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
+        // A short pulse when shown or changed, not a loop that redraws (and, on the
+        // iPad display, is captured and encoded) for as long as the pane is open (B05b-07).
+        .onAppear { playPulse() }
+        .onChange(of: selection) { _, _ in playPulse() }
     }
 }
 
@@ -1943,6 +2298,11 @@ private struct QualityPresetVisualPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered: QualityPreset?
     @State private var animateWave = false
+
+    private func playWave() {
+        guard !reduceMotion else { return }
+        withAnimation(.easeInOut(duration: 0.75).repeatCount(3, autoreverses: true)) { animateWave.toggle() }
+    }
 
     private func subtitle(for preset: QualityPreset) -> String {
         switch preset {
@@ -2042,12 +2402,9 @@ private struct QualityPresetVisualPicker: View {
             )
             .id(selection)
         }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
-                animateWave = true
-            }
-        }
+        // A short wave when shown or changed, not an endless loop (B05b-07).
+        .onAppear { playWave() }
+        .onChange(of: selection) { _, _ in playWave() }
     }
 
     @ViewBuilder

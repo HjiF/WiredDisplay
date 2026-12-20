@@ -74,6 +74,21 @@ public enum UpdateCheck {
 
     /// Extracts `TeamIdentifier=<id>` from `codesign -dvv` stderr output.
     /// Returns nil for ad-hoc builds (`not set`) or missing lines.
+    /// The Developer ID team an in-app update must be signed by, written into
+    /// Info.plist at build time (`WDUpdateTeamID`). Nil when the build has none
+    /// (a local or ad-hoc build): such copies cannot install updates (CL-014).
+    public static func pinnedUpdateTeam(_ raw: String?) -> String? {
+        guard let raw, (8...12).contains(raw.count),
+              raw.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else { return nil }
+        return raw
+    }
+
+    /// Whether a staged update's team is acceptable (CL-014): it must equal the pinned team.
+    public static func updateTeamAllowed(staged: String?, pinned: String?) -> Bool {
+        guard let staged, let pinned else { return false }
+        return staged == pinned
+    }
+
     public static func parseTeamIdentifier(fromCodesignOutput output: String) -> String? {
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)

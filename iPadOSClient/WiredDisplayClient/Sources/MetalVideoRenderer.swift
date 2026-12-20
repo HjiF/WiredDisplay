@@ -149,8 +149,18 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     private var lastSubmittedAt: CFTimeInterval = 0
     var lastSubmittedTime: CFTimeInterval { lock.withLock { lastSubmittedAt } }
     private var replacedBeforeShown = 0
+    private var newestDecodedID: Int64 = .min
+
+    private func trace(_ id: Int64, _ stage: String) {
+        guard FrameSampling.traceEnabled, id != Self.replayID else { return }
+        ClientLog.write("frame trace client \(stage) \(id)")
+    }
     private var session: VTDecompressionSession?
     private var sessionFormat: CMFormatDescription?
+    /// Monotonic counter bumped on every CMFormatDescription change (resolution / chroma
+    /// switch) under `lock` so late async callbacks from an older VTDecompressionSession
+    /// never paint over a newer-resolution frame or report stale decode errors.
+    private var formatGeneration: UInt64 = 0
     /// The other lane's decoder (decodeQueue only).
     private var spare: [(format: CMFormatDescription, session: VTDecompressionSession)] = []
     private var failed: String?
@@ -164,6 +174,8 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     /// while the decoder was behind and are skipped. Under `lock`.
     private var nextToken = 0
     private var skipBelow = 0
+    /// Samples waiting for `decodeQueue`, by token; skipped ones are freed at once (CR-005).
+    private var queuedSamples = PendingDecodeQueue<CMSampleBuffer>()
     private var keyframeWanted = false
     private var lastKeyframeRequestTime: CFTimeInterval = 0
     private var backlogStalls = 0
@@ -230,7 +242,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         }
         // High-acutance 4x4 Keys cubic (a = -0.75) luma upscaler with contrast-adaptive soft anti-ringing.
         // Restores native Retina edge crispness on 1:1 Larger-mode streams without ringing halos or flat-area noise.
-        static inline half sharpUpscaleLuma(texture2d<half> luma, float2 uv) {
+        static inline half sharpUpscaleLuma(texture2d<half> luma, float2 uv, float4 range) {
             int w = int(luma.get_width()), h = int(luma.get_height());
             float2 p = uv * float2(float(w), float(h)) - 0.5f;
             int ix = int(floor(p.x)), iy = int(floor(p.y));
@@ -253,7 +265,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             }
             float spread = hi - lo;
             float margin = 0.05f * spread * smoothstep(0.03f, 0.16f, spread);
-            return half(clamp(acc, max(lo - margin, 16.0f / 255.0f), min(hi + margin, 235.0f / 255.0f)));
+            return half(clamp(acc, max(lo - margin, range.x), min(hi + margin, range.x + 1.0f / range.y)));
         }
         // Anti-ringing 4x4 Catmull-Rom (a = -0.5) chroma upscaler for 4:4:4 streams: keeps colored text crisp without fringes.
         static inline half2 sharpUpscaleChroma(texture2d<half> chroma, float2 uv) {
@@ -283,7 +295,9 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                               texture2d<half> chroma [[texture(1)]],
                               constant float2 &siting [[buffer(0)]], constant uint &sampleMode [[buffer(1)]],
                               constant float &scaledTextStrength [[buffer(2)]],
-                              constant Lens &lens [[buffer(3)]]) {
+                              constant Lens &lens [[buffer(3)]],
+                              constant uint &smoothGradients [[buffer(4)]],
+                              constant float4 &range [[buffer(5)]]) {
             constexpr sampler s(filter::linear, address::clamp_to_edge);
             uint2 pixel = uint2(in.position.xy);
             float2 uv = in.uv;
@@ -375,7 +389,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             bool direct = (sampleMode == 1u) && !bent && !domed;
             bool sharpUpscale = (sampleMode == 2u) && !bent && !domed;
             half lumaCode = direct ? luma.read(pixel).r
-                          : (sharpUpscale ? sharpUpscaleLuma(luma, uv) : luma.sample(s, uv).r);
+                          : (sharpUpscale ? sharpUpscaleLuma(luma, uv, range) : luma.sample(s, uv).r);
             if (direct && scaledTextStrength > 0.0f) {
                 uint2 last = uint2(luma.get_width() - 1, luma.get_height() - 1);
                 uint2 left = uint2(max(pixel.x, 1u) - 1u, pixel.y);
@@ -394,9 +408,47 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             // 4:2:0 still needs chroma reconstruction at the signalled sample position.
             half2 chromaCode = direct && fullChroma ? chroma.read(pixel).rg
                              : (sharpUpscale && fullChroma ? sharpUpscaleChroma(chroma, uv) : chroma.sample(s, uv + siting).rg);
+            // Smooth gradients (BUG-035 on Metal overlay + macOS 8-bit dark blur debanding):
+            // 1. Edge-preserving 4-tap rotated-grid micro-deband ONLY when all 4 neighbors stay within
+            //    2.4/255 luma steps (100% untouched on text, icons, hairlines, and sharp detail).
+            // 2. Triangular Interleaved Gradient Noise (IGN) dither before 10-bit/panel scanout.
+            float ign = 0.0f;
+            if (smoothGradients != 0u && !bent && !domed) {
+                ign = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
+                // 20 px (~10 pt on 2x Retina) rotated-grid radius reaches across wide dark-blur bands
+                // with the exact same 4 taps (zero extra GPU cost), strictly guarded at 3.2/255 so
+                // text, icons, and even faint UI hairlines (>=15/255) stay 100% bit-exact sharp.
+                float radius = 20.0f * (0.25f + 0.75f * ign);
+                float angle = ign * 6.2831853f;
+                float2 invSize = 1.0f / float2(float(luma.get_width()), float(luma.get_height()));
+                float2 d1 = float2(cos(angle), sin(angle)) * radius * invSize;
+                float2 d2 = float2(-d1.y, d1.x);
+                half y0 = luma.sample(s, uv + d1).r;
+                half y1 = luma.sample(s, uv - d1).r;
+                half y2 = luma.sample(s, uv + d2).r;
+                half y3 = luma.sample(s, uv - d2).r;
+                half yMaxDiff = max(max(abs(y0 - lumaCode), abs(y1 - lumaCode)),
+                                    max(abs(y2 - lumaCode), abs(y3 - lumaCode)));
+                if (yMaxDiff < half(3.2 / 255.0)) {
+                    float2 cuv = uv + siting;
+                    half2 c0 = chroma.sample(s, cuv + d1).rg;
+                    half2 c1 = chroma.sample(s, cuv - d1).rg;
+                    half2 c2 = chroma.sample(s, cuv + d2).rg;
+                    half2 c3 = chroma.sample(s, cuv - d2).rg;
+                    half cMaxDiff = max(max(max(abs(c0.x - chromaCode.x), abs(c0.y - chromaCode.y)),
+                                            max(abs(c1.x - chromaCode.x), abs(c1.y - chromaCode.y))),
+                                        max(max(abs(c2.x - chromaCode.x), abs(c2.y - chromaCode.y)),
+                                            max(abs(c3.x - chromaCode.x), abs(c3.y - chromaCode.y))));
+                    if (cMaxDiff < half(3.2 / 255.0)) {
+                        half w = 1.0h - smoothstep(half(1.6 / 255.0), half(3.2 / 255.0), max(yMaxDiff, cMaxDiff));
+                        lumaCode = mix(lumaCode, (y0 + y1 + y2 + y3) * 0.25h, w);
+                        chromaCode = mix(chromaCode, (c0 + c1 + c2 + c3) * 0.25h, w);
+                    }
+                }
+            }
             // BT.709 video range (MSB-aligned 10-bit reads the same as 8-bit).
-            half y = (lumaCode - half(16.0 / 255.0)) * half(255.0 / 219.0);
-            half2 c = (chromaCode - half(128.0 / 255.0)) * half(255.0 / 224.0);
+            half y = (lumaCode - half(range.x)) * half(range.y);
+            half2 c = (chromaCode - half(range.z)) * half(range.w);
             half3 rgb = half3(y + 1.5748h * c.y, y - 0.1873h * c.x - 0.4681h * c.y, y + 1.8556h * c.x);
             if (bent) {
                 // Chromatic aberration (P1-193): red bends 30% farther, blue 30% less, at most
@@ -408,10 +460,10 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 // P1-229: at most 7 pt apart (was 12): wide enough to read as glass, not doubled.
                 float2 split = bend * min(0.3f * lens.dispersion, 7.0f * lens.dispersion / bendPixels);
                 float2 uvR = uv + split, uvB = uv - split;
-                half yR = (luma.sample(s, uvR).r - half(16.0 / 255.0)) * half(255.0 / 219.0);
-                half2 cR = (chroma.sample(s, uvR + siting).rg - half(128.0 / 255.0)) * half(255.0 / 224.0);
-                half yB = (luma.sample(s, uvB).r - half(16.0 / 255.0)) * half(255.0 / 219.0);
-                half2 cB = (chroma.sample(s, uvB + siting).rg - half(128.0 / 255.0)) * half(255.0 / 224.0);
+                half yR = (luma.sample(s, uvR).r - half(range.x)) * half(range.y);
+                half2 cR = (chroma.sample(s, uvR + siting).rg - half(range.z)) * half(range.w);
+                half yB = (luma.sample(s, uvB).r - half(range.x)) * half(range.y);
+                half2 cB = (chroma.sample(s, uvB + siting).rg - half(range.z)) * half(range.w);
                 if (lens.fringe.w > 0.5f) {
                     // Leaving (P1-200): one side of the split in the screen's colour, the other in
                     // its complement; flat areas keep their colour exactly.
@@ -429,11 +481,19 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 half3 acc = rgb;
                 for (int i = 1; i <= 4; i++) {
                     float2 t = uv + puckerSmear * (float(i) / 4.0f);
-                    half ty = (luma.sample(s, t).r - half(16.0 / 255.0)) * half(255.0 / 219.0);
-                    half2 tc = (chroma.sample(s, t + siting).rg - half(128.0 / 255.0)) * half(255.0 / 224.0);
+                    half ty = (luma.sample(s, t).r - half(range.x)) * half(range.y);
+                    half2 tc = (chroma.sample(s, t + siting).rg - half(range.z)) * half(range.w);
                     acc += half3(ty + 1.5748h * tc.y, ty - 0.1873h * tc.x - 0.4681h * tc.y, ty + 1.8556h * tc.x);
                 }
                 rgb = acc * 0.2h * half(puckerShade);
+            }
+            if (smoothGradients != 0u && !bent && !domed) {
+                float ign2 = fract(52.9829189f * fract(dot(in.position.xy + float2(5.588238f, 5.588238f),
+                                                           float2(0.06711056f, 0.00583715f))));
+                half dither = half(ign - ign2) * half(1.0 / 255.0);
+                // Keep pure OLED black and pure white bit-exact.
+                half3 edgeMask = step(half3(0.5 / 255.0), rgb) * step(rgb, half3(254.5 / 255.0));
+                rgb += dither * edgeMask;
             }
             return half4(saturate(rgb), 1.0h);
         }
@@ -453,7 +513,10 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         layer.pixelFormat = .bgr10a2Unorm // keeps 10-bit streams 10-bit to the panel
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.framebufferOnly = true
-        layer.maximumDrawableCount = 3 // 2 starved to 30 fps when composition held a buffer longer (D-042)
+        // D-042 measured starvation with two drawables. Keep three by default,
+        // but allow a controlled A/B run under identical refresh and workload.
+        layer.maximumDrawableCount = UserDefaults.standard.integer(forKey: "WDMetalDrawableCount") == 2 ? 2 : 3
+        layer.presentsWithTransaction = false
         layer.isOpaque = true
         layer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
     }
@@ -465,10 +528,36 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     /// giving true 1:1 physical pixel scanout.
     private var nativeDrawableSize: CGSize = .zero
     private var appliedDrawableSize: CGSize = .zero
+    private var configuredVideoSize: CGSize = .zero
     private var lastVideoSize: CGSize = .zero
+    /// True while Layer 2 Wi-Fi congestion scaling is active (< 100%): keeps drawableSize
+    /// at native (no swapchain reallocation), disables overscale sharpening, and uses
+    /// fast hardware bilinear upscaling.
+    private var congestionScaled = false
+    /// When on (default), applies edge-preserving micro-deband + TPDF IGN dithering in `fmain`.
+    private var smoothGradientsEnabled = true
 
-    private static func desiredDrawableSize(video: CGSize, native: CGSize) -> CGSize {
-        guard video.width > 0, video.height > 0, native.width > 0, native.height > 0,
+    func setSmoothGradients(_ enabled: Bool) {
+        lock.withLock { smoothGradientsEnabled = enabled }
+    }
+
+    func setStreamScalePercent(_ percent: Int) {
+        let scaled = percent < 100
+        let target: CGSize? = lock.withLock {
+            congestionScaled = scaled
+            if scaled { scaledTextStrength = 0 }
+            let video = configuredVideoSize == .zero ? lastVideoSize : configuredVideoSize
+            let desired = Self.desiredDrawableSize(video: video, native: nativeDrawableSize, congestionScaled: scaled)
+            guard desired.width > 0, desired.height > 0, appliedDrawableSize != desired else { return nil }
+            appliedDrawableSize = desired
+            return desired
+        }
+        if let target { layer.drawableSize = target }
+    }
+
+    private static func desiredDrawableSize(video: CGSize, native: CGSize, congestionScaled: Bool) -> CGSize {
+        guard !congestionScaled,
+              video.width > 0, video.height > 0, native.width > 0, native.height > 0,
               video.width < native.width, video.height < native.height,
               abs(video.width / video.height - native.width / native.height) < 0.005 else {
             return native
@@ -484,7 +573,8 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                             height: (bounds.height * scale).rounded())
         let desired = lock.withLock { () -> CGSize in
             nativeDrawableSize = native
-            let target = Self.desiredDrawableSize(video: lastVideoSize, native: native)
+            let video = configuredVideoSize == .zero ? lastVideoSize : configuredVideoSize
+            let target = Self.desiredDrawableSize(video: video, native: native, congestionScaled: congestionScaled)
             appliedDrawableSize = target
             return target
         }
@@ -493,8 +583,9 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
 
     /// The host scales non-native HiDPI rasters (More/Most downscale or Larger upscale) to the panel.
     func setStreamGeometry(_ config: StreamConfig?) {
+        let isCongestion = lock.withLock { congestionScaled }
         var strength: Float = 0
-        if scaledTextEnabled, let config, config.pixelWidth > 0, config.pixelHeight > 0 {
+        if !isCongestion, scaledTextEnabled, let config, config.pixelWidth > 0, config.pixelHeight > 0 {
             let horizontal = 2 * Float(config.pointWidth) / Float(config.pixelWidth)
             let vertical = 2 * Float(config.pointHeight) / Float(config.pixelHeight)
             let overscale = min(horizontal, vertical) - 1
@@ -505,7 +596,23 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 strength = min(2.2 * underscale, 0.40)
             }
         }
-        lock.withLock { scaledTextStrength = strength }
+        // SwiftUI calls this on the main thread when StreamConfig changes, before
+        // the corresponding pictures reach Metal in the common path. Configure
+        // the drawable now, rather than allocating an old-sized drawable first.
+        let newSize: CGSize? = lock.withLock {
+            scaledTextStrength = strength
+            guard let config, config.pixelWidth > 0, config.pixelHeight > 0 else {
+                configuredVideoSize = .zero
+                return nil
+            }
+            let video = CGSize(width: Int(config.pixelWidth), height: Int(config.pixelHeight))
+            configuredVideoSize = video
+            let desired = Self.desiredDrawableSize(video: video, native: nativeDrawableSize, congestionScaled: congestionScaled)
+            guard desired.width > 0, desired.height > 0, desired != appliedDrawableSize else { return nil }
+            appliedDrawableSize = desired
+            return desired
+        }
+        if let newSize { layer.drawableSize = newSize }
     }
 
     /// Gates Metal GPU commits so iPadOS never terminates the app with
@@ -547,7 +654,9 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             pending = nil
             if removingImage { lastFrame = nil }
             generation += 1
+            newestDecodedID = .min
             backlog.reset()
+            queuedSamples.removeAll()
             keyframeWanted = false
         }
         presentQueue.async { [self] in
@@ -566,6 +675,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     func enqueue(_ sample: CMSampleBuffer) {
         let enqueued = CACurrentMediaTime()
         let isKeyframe = !Self.isNotSync(sample)
+        let wireID = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default).value
         let admitted: (generation: Int, token: Int)? = lock.withLock {
             let decision = backlog.admit(isKeyframe: isKeyframe, now: enqueued)
             if case .drop(let overflow) = decision {
@@ -580,12 +690,20 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             }
             let token = nextToken
             nextToken += 1
-            if decision == .decodeSkippingQueued { skipBelow = token }
+            queuedSamples.insert(sample, token: token)
+            if decision == .decodeSkippingQueued {
+                skipBelow = token
+                queuedSamples.drop(below: token)
+            }
             return (generation, token)
         }
-        guard let admitted else { return }
+        guard let admitted else {
+            trace(wireID, "decode-rejected")
+            return
+        }
+        trace(wireID, "decode-admitted")
         decodeQueue.async { [self] in
-            decode(sample, enqueued: enqueued, generation: admitted.generation, token: admitted.token)
+            decode(enqueued: enqueued, generation: admitted.generation, token: admitted.token)
         }
     }
 
@@ -604,14 +722,23 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
 
     // MARK: decode (decodeQueue)
 
-    private func decode(_ sample: CMSampleBuffer, enqueued: CFTimeInterval, generation: Int, token: Int) {
+    private func decode(enqueued: CFTimeInterval, generation: Int, token: Int) {
         let finishBacklog: @Sendable () -> Void = { [weak self] in
             self?.lock.withLock {
                 if self?.generation == generation { self?.backlog.finished() }
             }
         }
         // Flushed meanwhile, or overtaken by a keyframe while behind.
-        guard lock.withLock({ self.generation == generation && token >= skipBelow }) else {
+        // Overtaken samples were already freed at admission (CR-005), so a
+        // superseded trace is logged only for one still held here.
+        let taken: (sample: CMSampleBuffer?, current: Bool) = lock.withLock {
+            (queuedSamples.take(token), self.generation == generation && token >= skipBelow)
+        }
+        guard taken.current, let sample = taken.sample else {
+            if let stale = taken.sample {
+                trace(CMTimeConvertScale(stale.presentationTimeStamp, timescale: 1_000_000_000, method: .default).value,
+                      "decode-superseded")
+            }
             finishBacklog()
             return
         }
@@ -631,12 +758,14 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 session = makeSession(format)
             }
             sessionFormat = format
+            lock.withLock { self.formatGeneration &+= 1 }
             while spare.count > 1 { VTDecompressionSessionInvalidate(spare.removeFirst().session) }
         }
         guard let session else {
             finishBacklog()
             return
         }
+        let fmtGen = lock.withLock { self.formatGeneration }
         let sampleID = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default).value
         let transitMS = (CMGetAttachment(sample, key: "WiredDisplayTransitMS" as CFString, attachmentModeOut: nil) as? NSNumber)?.doubleValue
         var flags = VTDecodeInfoFlags()
@@ -648,26 +777,40 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             defer { finishBacklog() }
             guard let self else { return }
             guard status == noErr, let image else {
+                self.trace(sampleID, "decode-failed")
                 self.lock.withLock {
-                    if self.generation == generation { self.failed = "decode \(status)" }
+                    if self.generation == generation, self.formatGeneration == fmtGen {
+                        self.failed = "decode \(status)"
+                    }
                 }
                 return
             }
             let needsDraw = self.lock.withLock { () -> Bool in
-                guard self.generation == generation, !self.backgrounded else { return false }
-                if let current = self.pending, current.sampleID != Self.replayID, sampleID < current.sampleID {
+                guard self.generation == generation, self.formatGeneration == fmtGen, !self.backgrounded else { return false }
+                // A delayed callback can arrive even after the newer frame has been
+                // removed from pending and submitted to Metal.
+                guard sampleID > self.newestDecodedID else {
+                    self.replacedBeforeShown += 1
+                    self.trace(sampleID, "decode-stale")
                     return false
                 }
+                self.newestDecodedID = sampleID
+                self.trace(sampleID, "decoded")
                 let had = self.pending != nil
                 let replaced = had && self.pending?.sampleID != Self.replayID
+                let previousID = self.pending?.sampleID
                 let decoded = CACurrentMediaTime()
                 self.pending = (image, enqueued, decoded, sampleID, transitMS)
-                if replaced { self.replacedBeforeShown += 1 }
+                if replaced {
+                    self.replacedBeforeShown += 1
+                    if let previous = previousID { self.trace(previous, "render-replaced") }
+                }
                 return !had
             }
             if needsDraw { self.presentQueue.async { self.drawPending() } }
         }
         if status != noErr {
+            trace(sampleID, "decode-submit-failed")
             finishBacklog()
             lock.withLock {
                 if self.generation == generation { failed = "decode submit \(status)" }
@@ -753,7 +896,13 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                     self.drawPending(retry: retry + 1)
                 }
             } else {
-                lock.withLock { pending = nil } // the next decoded frame schedules a draw again
+                lock.withLock {
+                    if let pending, pending.sampleID != Self.replayID {
+                        replacedBeforeShown += 1
+                        trace(pending.sampleID, "drawable-timeout")
+                    }
+                    pending = nil
+                } // the next decoded frame schedules a draw again
                 ClientLog.write("metal: no drawable after \(retry) retries; frame dropped")
             }
             return
@@ -763,9 +912,10 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         // while this one is preparing, it must see `pending == nil` so it schedules
         // the next `drawPending()` (leaving `pending` set stranded draws permanently).
         guard let cache = textureCache,
-              let frame = lock.withLock({ () -> (buffer: CVPixelBuffer, enqueued: CFTimeInterval, decoded: CFTimeInterval, sampleID: Int64, transitMS: Double?)? in
-                  defer { pending = nil }
-                  return pending
+              let (frame, renderGeneration) = lock.withLock({ () -> ((buffer: CVPixelBuffer, enqueued: CFTimeInterval, decoded: CFTimeInterval, sampleID: Int64, transitMS: Double?), Int)? in
+                  guard let pending else { return nil }
+                  self.pending = nil
+                  return (pending, generation)
               }) else { return }
         let buffer = frame.buffer
         let replay = frame.sampleID == Self.replayID
@@ -790,19 +940,24 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         let tenBit = type == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || type == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
         guard let luma = texture(buffer, plane: 0, format: tenBit ? .r16Unorm : .r8Unorm, cache: cache),
               let chroma = texture(buffer, plane: 1, format: tenBit ? .rg16Unorm : .rg8Unorm, cache: cache),
-              let commands = queue.makeCommandBuffer() else { return }
+              let commands = queue.makeCommandBuffer() else {
+            trace(frame.sampleID, "render-setup-failed")
+            return
+        }
         // Aspect fit, like videoGravity .resizeAspect.
         let video = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
         let newDrawableSize = lock.withLock { () -> CGSize? in
             lastVideoSize = video
-            let desired = Self.desiredDrawableSize(video: video, native: nativeDrawableSize)
+            guard configuredVideoSize == .zero || configuredVideoSize == video else { return nil }
+            let desired = Self.desiredDrawableSize(video: video, native: nativeDrawableSize, congestionScaled: congestionScaled)
             guard desired.width > 0, desired.height > 0, desired != appliedDrawableSize else { return nil }
             appliedDrawableSize = desired
             return desired
         }
         if let newDrawableSize {
             DispatchQueue.main.async { [weak self] in
-                self?.layer.drawableSize = newDrawableSize
+                guard let self, self.lock.withLock({ self.appliedDrawableSize == newDrawableSize }) else { return }
+                self.layer.drawableSize = newDrawableSize
             }
             ClientLog.write("metal: matched drawableSize to \(Int(newDrawableSize.width))x\(Int(newDrawableSize.height)) (1:1 scanout)")
         }
@@ -820,11 +975,17 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         pass.colorAttachments[0].loadAction = fullScreen ? .dontCare : .clear
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
+            trace(frame.sampleID, "render-encoder-failed")
+            return
+        }
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
         // 1 = 1:1 pixel-matched; 2 = upscaling crisp 1:1 Larger framebuffer on GPU; 0 = general linear.
-        var sampleMode: UInt32 = if target == video {
+        let isCongestionScaled = lock.withLock { congestionScaled }
+        var sampleMode: UInt32 = if isCongestionScaled {
+            0
+        } else if target == video {
             1
         } else if video.width > 0, video.height > 0, video.width < target.width, video.height < target.height {
             2
@@ -845,6 +1006,11 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
              lens?.bevel ?? 1, lens?.bevelAmp ?? 0, lens?.dispersion ?? 1, lens?.echo ?? 0,
              lens?.bulge ?? 0, lens?.bulgeRadius ?? 1, lens?.fringe ?? .zero)
         encoder.setFragmentBytes(&lensBytes, length: MemoryLayout.size(ofValue: lensBytes), index: 3)
+        var smoothFlag: UInt32 = lock.withLock { smoothGradientsEnabled } ? 1 : 0
+        encoder.setFragmentBytes(&smoothFlag, length: MemoryLayout<UInt32>.size, index: 4)
+        // CR-007: 8-bit and 10-bit planes need their own black, white and chroma levels.
+        var range = VideoRangeCoefficients.forTenBit(tenBit).packed
+        encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
         encoder.setFragmentTexture(CVMetalTextureGetTexture(luma), index: 0)
         encoder.setFragmentTexture(CVMetalTextureGetTexture(chroma), index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -859,7 +1025,8 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         // meter and the reveal's picture-ready check.
         if !replay { drawable.addPresentedHandler { [weak self] shown in
             let time = shown.presentedTime
-            guard let self, time >= submitted else { return }
+            guard let self, time >= submitted,
+                  self.lock.withLock({ self.generation == renderGeneration }) else { return }
             let timing = PresentationTiming(total: time - enqueued, decode: decoded - enqueued,
                                             readyToSubmit: submitted - decoded,
                                             drawableWait: drawableAcquired - drawableRequested,
@@ -869,6 +1036,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                                        sampleID, transitMS, timing.total * 1000, timing.decode * 1000,
                                        timing.readyToSubmit * 1000, timing.submitToGlass * 1000))
             }
+            self.trace(sampleID, "presented at=\(time)")
             self.notePresented(at: time, timing: timing)
         } }
         #else
@@ -880,13 +1048,19 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             _ = (luma, chroma) // keep textures alive until done
             let start = completed.gpuStartTime
             let end = completed.gpuEndTime
-            guard let self, start > 0, end >= start else { return }
+            guard let self else { return }
+            if completed.status == .error { self.trace(sampleID, "gpu-failed") }
+            guard start > 0, end >= start else { return }
             self.lock.withLock {
                 // Limit samples if commands complete but presentation callbacks stop.
                 if self.gpuTimes.count < 1024 { self.gpuTimes.append(end - start) }
             }
         }
-        guard !lock.withLock({ backgrounded }) else { return }
+        guard lock.withLock({ !backgrounded && generation == renderGeneration }) else {
+            trace(sampleID, "render-superseded")
+            return
+        }
+        trace(sampleID, "render-submit")
         commands.commit()
         // Let the texture cache drop entries for buffers no longer in use
         // (audit: it was never flushed).

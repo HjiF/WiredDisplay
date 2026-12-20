@@ -46,13 +46,20 @@ enum FinishMarker {
 
     static var url: URL? { EventLog.documentsURL?.appendingPathComponent(fileName) }
 
-    static func set(events: EventLog) {
-        guard let url else { return }
+    /// Returns whether the Mac can now see the end of the test (CR-030).
+    @discardableResult
+    static func set(events: EventLog) -> Bool {
+        guard let url else {
+            events.append("MARKER write failed: no Documents folder")
+            return false
+        }
         do {
             try Data("finished \(Date())\nlog \(events.fileName)\n".utf8).write(to: url, options: .atomic)
             events.append("MARKER \(fileName) written")
+            return true
         } catch {
             events.append("MARKER write failed: \(error)")
+            return false
         }
     }
 
@@ -72,6 +79,7 @@ struct ProbeView: View {
     let network: NetworkWatcher
     let events: EventLog
     @Binding var finished: Bool
+    @State private var markerFailed = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { context in
@@ -137,10 +145,12 @@ struct ProbeView: View {
                 .buttonStyle(.bordered)
             } else {
                 Button("Selesai") {
-                    finished = true
                     events.append("USER finished E-05b")
                     server.stop(reason: "user finished")
-                    FinishMarker.set(events: events)
+                    // Finished only once the Mac can see the marker; otherwise the button
+                    // stays so the marker can be written again without restarting (CR-030).
+                    markerFailed = !FinishMarker.set(events: events)
+                    finished = !markerFailed
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -166,6 +176,8 @@ struct ProbeView: View {
                 .font(.footnote.monospaced())
             if finished {
                 Text("Selesai. Silakan kembali ke Sidecar.").font(.headline).foregroundStyle(.green)
+            } else if markerFailed {
+                Text("Penanda selesai gagal ditulis. Tekan Selesai lagi.").font(.headline).foregroundStyle(.red)
             }
         }
     }

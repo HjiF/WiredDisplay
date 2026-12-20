@@ -39,13 +39,46 @@ final class AppModel {
     private var inBackground = false
     private var reconnectWork: DispatchWorkItem?
     /// What the user turned on; a failed start clears `audio`'s state but not this.
-    private var wantedAudio = (speaker: false, microphone: false)
+    /// The microphone part is consent, kept per Mac and per foreground period (P-057).
+    private var wantedAudio: (speaker: Bool, microphone: Bool) {
+        get { (wantedSpeaker, consent.isGranted(.microphone)) }
+        set {
+            wantedSpeaker = newValue.speaker
+            if !newValue.microphone {
+                consent.revoke(.microphone)
+            } else if !consent.isGranted(.microphone) {
+                consent.grant(.microphone, connectedMac: connectedMac)
+            }
+            refreshConsentUI()
+        }
+    }
+    private var wantedSpeaker = false
+    /// Microphone and camera consent: for one Mac, while the app is in front (P-057, CR-035, CR-037).
+    private var consent = CaptureConsent()
+    /// Fingerprint of the Mac whose session is up, nil when none is.
+    private var connectedMac: String?
     /// Exposed for the Speaker toggle so toggling speaker while disconnected preserves mic intent.
     var wantedMicrophone: Bool { wantedAudio.microphone }
     /// The webcam the user (or the Mac) asked for. The camera itself runs only while a Mac
     /// session is up and the app is in front (audit 2026-11-29 #3, #4).
-    private var wantedCamera = false
-    private var macConnected = false
+    private var wantedCamera: Bool {
+        get { consent.isGranted(.camera) }
+        set {
+            if !newValue {
+                consent.revoke(.camera)
+            } else if !consent.isGranted(.camera) {
+                consent.grant(.camera, connectedMac: connectedMac)
+            }
+            refreshConsentUI()
+        }
+    }
+    private var macConnected: Bool { connectedMac != nil }
+
+    /// Switches show a device that waits for a Mac as on, so it can be turned off (CR-037).
+    private func refreshConsentUI() {
+        connection.microphonePending = consent.isPending(.microphone, connectedMac: connectedMac)
+        connection.cameraPending = consent.isPending(.camera, connectedMac: connectedMac)
+    }
     /// Generation counters invalidate in-flight async OS permission prompts if the user
     /// disables the peripheral, disconnects, or backgrounds the app before the prompt resolves (CAM-003).
     private var cameraRequestGeneration: UInt64 = 0
@@ -101,8 +134,8 @@ final class AppModel {
             session.onCameraKeyframeRequest = { [weak camera] in
                 camera?.requestKeyframe()
             }
-            session.onMacSession = { [weak self] connected in
-                self?.macSessionChanged(connected)
+            session.onMacSession = { [weak self] mac in
+                self?.macSessionChanged(mac)
             }
             audio.onStateChange = { [weak self, weak session] speaker, microphone in
                 guard let self else { return }
@@ -125,6 +158,9 @@ final class AppModel {
             }
             session.onBrightness = { [weak self] value in self?.applyBrightness(value) }
             videoView.onShapeChange = { [weak self] portrait in self?.viewShapeChanged(portrait: portrait) }
+        videoView.onViewportChange = { [weak self] pixelSize, scale, isFullscreen in
+            self?.viewViewportChanged(pixelSize: pixelSize, scale: scale, isFullscreen: isFullscreen)
+        }
             session.onCursor = { [weak self] x, y, visible in self?.videoView.setCursor(x: x, y: y, visible: visible) }
             session.onMacVolume = { [weak self] _, muted in self?.videoView.setMacMuted(muted) }
             session.onCursorImage = { [weak self] image in
@@ -175,10 +211,18 @@ final class AppModel {
         inBackground = true
         // Gate Metal GPU commits synchronously before entering background (especially when background audio keeps the process alive).
         videoView.metalRenderer?.setBackgrounded(true)
-        // iPadOS suspends camera capture in the background; stop cleanly and tell the Mac.
-        // `wantedCamera` stays, so the webcam comes back in the foreground.
+        // Consent ends with the foreground period (P-057): the camera and the
+        // microphone stay off until the user turns them on again. Pending
+        // permission prompts are dropped too (CR-035).
+        consent.leftForeground()
+        refreshConsentUI()
         cameraRequestGeneration &+= 1
+        micRequestGeneration &+= 1
         camera.stop()
+        if audio.microphoneOn {
+            connection.microphoneOn = false
+            audio.apply(speaker: audio.speakerOn && wantedAudio.speaker, microphone: false)
+        }
         if audio.isActive {
             session?.setVideoActive(false)
         } else {
@@ -309,7 +353,8 @@ final class AppModel {
         guard enabled else { return setAudio(speaker: wantedAudio.speaker, microphone: false) }
         Task { @MainActor in
             let granted = await ClientAudio.requestMicrophonePermission()
-            guard gen == micRequestGeneration else { return }
+            // A grant that arrives after the app left the foreground does not start capture (CR-035).
+            guard gen == micRequestGeneration, !inBackground else { return }
             if granted {
                 setAudio(speaker: wantedAudio.speaker, microphone: true)
             } else {
@@ -319,9 +364,14 @@ final class AppModel {
         }
     }
 
-    private func macSessionChanged(_ connected: Bool) {
-        macConnected = connected
-        if connected {
+    /// - Parameter mac: the fingerprint of the Mac whose session started, nil when it ended.
+    private func macSessionChanged(_ mac: String?) {
+        let connected = mac != nil
+        connectedMac = mac
+        if let mac {
+            // Consent given for another Mac ends here (P-057).
+            consent.macConnected(mac)
+            refreshConsentUI()
             reportBattery()
             resumeCameraIfWanted()
             if wantedAudio.microphone && !inBackground && !audio.microphoneOn {
@@ -329,7 +379,8 @@ final class AppModel {
             }
         } else {
             // Nobody receives camera or microphone streams now: cancel pending permission prompts
-            // and pause capture without forgetting `wantedAudio.microphone` so reconnect resumes it.
+            // and pause capture. The consent stays for this Mac, so its reconnect resumes it.
+            refreshConsentUI()
             cameraRequestGeneration &+= 1
             micRequestGeneration &+= 1
             camera.stop()
@@ -344,9 +395,13 @@ final class AppModel {
     }
 
     private func resumeCameraIfWanted() {
-        guard wantedCamera, macConnected, !inBackground, !connection.cameraOn,
-              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
-        camera.apply(enabled: true, centerStage: connection.cameraCenterStage)
+        guard wantedCamera, macConnected, !inBackground, !connection.cameraOn else { return }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: camera.apply(enabled: true, centerStage: connection.cameraCenterStage)
+        // Turned on while no Mac was connected: ask now that one is (consent is already bound to it).
+        case .notDetermined: setCamera(enabled: true)
+        default: break
+        }
     }
 
     func setCamera(enabled: Bool, centerStage: Bool? = nil) {
@@ -387,7 +442,7 @@ final class AppModel {
     private func makeHello() -> Hello {
         let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
         let (width, height) = Self.panelPixels(portrait: Self.isPortrait)
-        let scale = UInt8(clamping: Int((screen?.nativeScale ?? 2).rounded()))
+        let scale = UInt8(clamping: Int((screen?.scale ?? 2).rounded()))
         let refresh = UInt16(clamping: screen?.maximumFramesPerSecond ?? 60)
         // HEVC only where it is decoded in hardware (D-031); H.264 always.
         var codecs: CodecSet = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? [.h264, .hevc] : [.h264]
@@ -407,17 +462,65 @@ final class AppModel {
         return scene?.effectiveGeometry.interfaceOrientation.isPortrait ?? false
     }
 
-    /// Panel pixels in the given orientation (nativeBounds is portrait-up).
+    /// Panel logical-Retina pixels in the given orientation (`screen.bounds * screen.scale`).
+    /// With `UIRequiresFullScreen = NO`, iPadOS Display Zoom: More Space reports physical
+    /// `nativeBounds` (2732x2048) while `bounds * scale` preserves the More Space backing
+    /// size (3180x2384 -> 1590x1192 pt Default, 1366x1024 pt Larger).
     static func panelPixels(portrait: Bool) -> (UInt32, UInt32) {
         let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
-        let native = screen?.nativeBounds.size ?? CGSize(width: 2048, height: 2732)
-        let long = UInt32(max(native.width, native.height)), short = UInt32(min(native.width, native.height))
+        let backing: CGSize
+        if let screen, screen.bounds.width > 0, screen.bounds.height > 0 {
+            let scale = max(screen.scale, 1)
+            backing = CGSize(width: (screen.bounds.width * scale).rounded(),
+                             height: (screen.bounds.height * scale).rounded())
+        } else {
+            backing = screen?.nativeBounds.size ?? CGSize(width: 2048, height: 2732)
+        }
+        let long = UInt32(max(backing.width, backing.height)) & ~1
+        let short = UInt32(min(backing.width, backing.height)) & ~1
         return portrait ? (short, long) : (long, short)
+    }
+
+    static let autoFitWindowKey = "autoFitWindowSize"
+    var autoFitWindowSize: Bool = UserDefaults.standard.object(forKey: "autoFitWindowSize") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoFitWindowSize, forKey: Self.autoFitWindowKey)
+            if let last = lastViewport {
+                viewViewportChanged(pixelSize: last.pixelSize, scale: last.scale, isFullscreen: last.isFullscreen)
+            }
+        }
+    }
+    private var lastViewport: (pixelSize: CGSize, scale: CGFloat, isFullscreen: Bool)?
+    private var viewportWork: DispatchWorkItem?
+
+    /// Layer 1 Adaptive Viewport: debounces freeform multi-window / Split View / fullscreen
+    /// resizes (300 ms) so dragging a window corner never triggers intermediate Mac rebuilds.
+    func viewViewportChanged(pixelSize: CGSize, scale: CGFloat, isFullscreen: Bool) {
+        lastViewport = (pixelSize, scale, isFullscreen)
+        viewportWork?.cancel()
+        if !isFullscreen { orientationWork?.cancel() }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let scaleU8 = UInt8(clamping: Int(scale.rounded()))
+                if self.autoFitWindowSize && !isFullscreen {
+                    let w = UInt32(max(2, Int(pixelSize.width.rounded()) & ~1))
+                    let h = UInt32(max(2, Int(pixelSize.height.rounded()) & ~1))
+                    self.session?.setViewportSize(width: w, height: h, scale: max(scaleU8, 1), isFullscreen: false)
+                } else {
+                    let portrait = pixelSize.height > pixelSize.width
+                    let (w, h) = Self.panelPixels(portrait: portrait)
+                    self.session?.setViewportSize(width: w, height: h, scale: max(scaleU8, 1), isFullscreen: true)
+                }
+            }
+        }
+        viewportWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
     private var orientationWork: DispatchWorkItem?
 
-    /// The view changed shape: after it settles, tell the Mac (rotation).
+    /// The view changed shape: after it settles, tell the Mac (legacy rotation fallback for older hosts).
     func viewShapeChanged(portrait: Bool) {
         orientationWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -440,8 +543,8 @@ final class AppModel {
 
     private static func pixelsPerInch() -> UInt16 {
         let model = modelIdentifier()
-        // mini 5 (iPad11,1/2), mini 6 (iPad14,1/2), mini A17 Pro (iPad16,1/2).
-        let minis: Set<String> = ["iPad11,1", "iPad11,2", "iPad14,1", "iPad14,2", "iPad16,1", "iPad16,2"]
+        // mini 5 (iPad11,1/2), mini 6 (iPad14,1/2), mini A17 Pro (iPad16,1/2), mini A20 Pro (iPad19,1/2).
+        let minis: Set<String> = ["iPad11,1", "iPad11,2", "iPad14,1", "iPad14,2", "iPad16,1", "iPad16,2", "iPad19,1", "iPad19,2"]
         return minis.contains(model) ? 326 : 264
     }
 }
@@ -520,7 +623,9 @@ struct RootView: View {
                         }
                         StatusScreen(info: statusInfo, onReconnect: { app.reconnect() },
                                      departing: departing,
-                                     onHeroIconCenter: { heroIconCenter = $0 })
+                                     onHeroIconCenter: { heroIconCenter = $0 },
+                                     multiMac: multiMacState,
+                                     multiMacActions: multiMacActions)
                             .environment(\.wdFocusPull, warpAmbientSince != nil)
                             // P1-228 (owner: leaving felt like two parts, "tidak seperti ketika
                             // connected"): the arrival played backwards. Out of the point the
@@ -550,6 +655,11 @@ struct RootView: View {
             // out of the tunnel's centre while the streaks keep running around it (P1-172).
             // Hidden (alpha 0, no hits) until revealed, so the overlay below stays usable.
             VideoSurface(view: app.videoView, streamConfig: connection.streamConfig)
+                .ignoresSafeArea(.keyboard)
+                .onChange(of: connection.streamScalePercent) { _, percent in
+                    app.videoView.metalRenderer?.setStreamScalePercent(percent)
+                    app.videoView.metalRenderer?.setStreamGeometry(connection.streamConfig)
+                }
                 .modifier(DesktopEmerge(shown: videoShown, fromWarp: emergeFromWarp, anchor: warpOrigin,
                                         receding: recedeStart != nil || desktopDropped,
                                         dropped: desktopDropped, reduceMotion: reduceMotion,
@@ -986,7 +1096,7 @@ struct RootView: View {
         .animation(reduceMotion ? nil : Motion.appEnter, value: connection.fileTransferToast == nil)
         .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
             guard connection.phase == .streaming, let text = UIPasteboard.general.string, !text.isEmpty else { return }
-            app.session?.sendLocalClipboardText(text)
+            app.session?.sendLocalClipboardText(text, pasteboardTypes: UIPasteboard.general.types)
         }
         .background(.black)
         .statusBarHidden(true)
@@ -1349,6 +1459,66 @@ struct RootView: View {
         }
     }
 
+    private static func mapAvailability(_ avail: PeerAvailability?) -> MacAvailabilityBadge {
+        switch avail {
+        case .connected(let t): return .connected(t == .usb ? "USB-C" : "Local Wi-Fi")
+        case .available(let t): return .available(t == .usb ? "USB-C" : "Local Wi-Fi")
+        case .notDetected, .none: return .notDetected
+        }
+    }
+
+    private var multiMacState: MultiMacState {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-wdDemoMultiMac") {
+            let demoRows: [PairedMacRow] = [
+                PairedMacRow(name: "MacBook Pro", fingerprint: "DEMO1111AAAA4444", model: "14-inch M4", disambiguator: "14-inch M4", availability: .connected("USB-C")),
+                PairedMacRow(name: "Mac mini", fingerprint: "DEMO2222BBBB5555", model: "M4 Pro", disambiguator: "M4 Pro", availability: .available("Local Wi-Fi")),
+                PairedMacRow(name: "MacBook Pro", fingerprint: "DEMO3333CCCC8879", model: "16-inch", disambiguator: "16-inch · ID 8879", availability: .notDetected),
+            ]
+            return MultiMacState(pairedMacs: demoRows, connectedFingerprint: "DEMO1111AAAA4444")
+        }
+        #endif
+        let peers = connection.pairedMacs
+        let rows = peers.map { peer in
+            PairedMacRow(
+                name: peer.name,
+                fingerprint: peer.fingerprint,
+                model: peer.model,
+                disambiguator: MacDisplayFormatter.disambiguator(for: peer, among: peers),
+                availability: Self.mapAvailability(connection.peerAvailability[peer.fingerprint])
+            )
+        }
+        return MultiMacState(
+            pairedMacs: rows,
+            connectedFingerprint: connection.connectedMacFingerprint,
+            targetFingerprint: connection.targetMacFingerprint,
+            fallbackFingerprint: connection.fallbackMacFingerprint,
+            isPairingNewMac: connection.isPairingNewMac,
+            switchTimedOut: connection.switchTimedOut,
+            pairRedirectFingerprint: connection.pairRedirectMacFingerprint,
+            removeMacError: connection.removeMacError
+        )
+    }
+
+    private var multiMacActions: MultiMacActions {
+        MultiMacActions(
+            onSelectMac: { fp in app.session?.selectMac(fingerprint: fp) },
+            onConnectNewMac: { app.session?.beginConnectNewMac() },
+            onCancel: { app.session?.cancelMacSwitchOrPairing() },
+            onRemoveMac: { fp in
+                app.session?.removePairedMac(fingerprint: fp) { removed in
+                    if removed {
+                        MacCardStyleStore.shared.remove(fingerprint: fp)
+                    }
+                }
+            },
+            onRenameMac: { fp, name in
+                app.session?.renamePairedMac(fingerprint: fp, to: name)
+            },
+            onDismissRemoveError: { connection.removeMacError = nil }
+        )
+    }
+
     private var statusInfo: StatusInfo {
         let stage: StatusInfo.Stage
         if connection.phase == .streaming || demoConnected {
@@ -1431,8 +1601,11 @@ struct ControlsPanel: View {
             showStatsHUD: $showStatsHUD,
             speaker: Binding(get: { connection.speakerOn },
                              set: { app.setAudio(speaker: $0, microphone: app.wantedMicrophone) }),
-            microphone: Binding(get: { connection.microphoneOn }, set: { app.setMicrophone($0) }),
-            camera: Binding(get: { connection.cameraOn }, set: { app.setCamera(enabled: $0) }),
+            microphone: Binding(get: { connection.microphoneOn || connection.microphonePending },
+                                set: { app.setMicrophone($0) }),
+            camera: Binding(get: { connection.cameraOn || connection.cameraPending }, set: { app.setCamera(enabled: $0) }),
+            microphonePending: connection.microphonePending,
+            cameraPending: connection.cameraPending,
             cameraCenterStage: Binding(get: { connection.cameraCenterStage },
                                        set: { app.setCamera(enabled: connection.cameraOn, centerStage: $0) }),
             cameraCenterStageSupported: connection.cameraCenterStageSupported,
@@ -1474,18 +1647,42 @@ struct ControlsPanel: View {
                 close()
                 app.session?.sleepMac()
             },
-            pairedMacs: connection.pairedMacs.map { PairedMacRow(name: $0.name, fingerprint: $0.fingerprint) },
+            pairedMacs: pairedMacRows,
             forgetPaired: { app.session?.forgetPairedMacs() },
+            onSelectMac: { fp in app.session?.selectMac(fingerprint: fp) },
+            onConnectNewMac: { app.session?.beginConnectNewMac() },
             onBiometricKeyChanged: { key in app.session?.sendBiometricPublicKey(key) },
             fileTransferStatus: connection.fileTransferStatus,
             fileTransferProgress: connection.fileTransferProgress,
             lastReceivedFileURL: connection.lastReceivedFileURL,
-            onSendFile: { url in app.session?.sendFile(url: url) },
-            onSendTempFile: { url, filename in app.session?.sendFile(url: url, displayName: filename, deleteAfterSend: true) },
+            onSendFile: { url, recipient in app.session?.sendFile(url: url, recipient: recipient) },
+            onSendTempFile: { url, filename, recipient in
+                app.session?.sendFile(url: url, displayName: filename, deleteAfterSend: true, recipient: recipient)
+            },
+            currentMac: { app.session?.currentMacFingerprint() },
             onFileError: { msg in connection.showFileToast(kind: .error, title: "Cannot Load Media", detail: msg, progress: nil) },
             reconnect: { app.reconnect() },
             close: close,
             device: app.deviceInfo)
+    }
+
+    private var pairedMacRows: [PairedMacRow] {
+        let peers = connection.pairedMacs
+        return peers.map { peer in
+            let badge: MacAvailabilityBadge
+            switch connection.peerAvailability[peer.fingerprint] {
+            case .connected(let t): badge = .connected(t == .usb ? "USB-C" : "Local Wi-Fi")
+            case .available(let t): badge = .available(t == .usb ? "USB-C" : "Local Wi-Fi")
+            case .notDetected, .none: badge = .notDetected
+            }
+            return PairedMacRow(
+                name: peer.name,
+                fingerprint: peer.fingerprint,
+                model: peer.model,
+                disambiguator: MacDisplayFormatter.disambiguator(for: peer, among: peers),
+                availability: badge
+            )
+        }
     }
 
     private var summary: SessionSummary {
@@ -2570,7 +2767,9 @@ final class MotionFrameProbe: NSObject {
     private var link: CADisplayLink?
     private var label = ""
     private var last: CFTimeInterval = 0
-    private var intervals: [Double] = []
+    /// Each interval with the display interval expected when it happened, so a
+    /// refresh-rate change mid-animation does not reclassify earlier frames (CR-036).
+    private var intervals: [(actual: Double, expected: Double)] = []
     private var expected: Double = 1.0 / 60
 
     func start(_ label: String) {
@@ -2588,10 +2787,10 @@ final class MotionFrameProbe: NSObject {
         link.invalidate()
         self.link = nil
         guard intervals.count > 2 else { return }
-        let ms = intervals.map { $0 * 1000 }
+        let ms = intervals.map { $0.actual * 1000 }
         let mean = ms.reduce(0, +) / Double(ms.count)
         let worst = ms.max() ?? 0
-        let hitches = intervals.filter { $0 > expected * 1.5 }.count
+        let hitches = intervals.filter { $0.actual > $0.expected * 1.5 }.count
         ClientLog.write(String(format: "motion %@: %d frames, mean %.1f ms, worst %.1f ms, hitches %d (display %.0f Hz)",
                                label, ms.count + 1, mean, worst, hitches, 1 / expected))
     }
@@ -2599,7 +2798,7 @@ final class MotionFrameProbe: NSObject {
     @objc private func tick(_ link: CADisplayLink) {
         let frame = link.targetTimestamp - link.timestamp
         if frame > 0 { expected = frame }
-        if last > 0 { intervals.append(link.timestamp - last) }
+        if last > 0 { intervals.append((link.timestamp - last, expected)) }
         last = link.timestamp
     }
 }

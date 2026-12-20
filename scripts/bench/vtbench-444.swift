@@ -51,8 +51,11 @@ for i in 0..<frames {
         let ph = CVPixelBufferGetHeightOfPlane(pb, plane)
         let pw = CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 1 : 2)
         for y in 0..<ph { let row = base + y * bpr; for x in 0..<pw { row[x] = 512 << 6 } }
-        let bx = (i * 13) % (W - 200)
-        for y in 900..<940 { let row = base + y * bpr; for x in bx..<(bx + 200 * (plane == 0 ? 1 : 2)) where x < pw { row[x] = UInt16((x * 37 + i * 101) % 1024) << 6 } }
+        // Start and width in this plane's elements: chroma holds a Cb,Cr pair per pixel, so
+        // both scale by 2 and the block never starts inside a pair (CR-025).
+        let per = plane == 0 ? 1 : 2
+        let bx = ((i * 13) % (W - 200)) * per
+        for y in 900..<940 { let row = base + y * bpr; for x in bx..<(bx + 200 * per) where x < pw { row[x] = UInt16((x * 37 + i * 101) % 1024) << 6 } }
     }
     CVPixelBufferUnlockBaseAddress(pb, [])
     let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)

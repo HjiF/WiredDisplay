@@ -181,7 +181,14 @@ def fetch_status(url):
         return "unknown", str(error)
 
 
-def run_online(root, facts, build, fetch=fetch_status):
+def fetch_latest_release():
+    """The latest public release tag without its "v". Injected in tests (CR-040)."""
+    api = "https://api.github.com/repos/sibawono/WiredDisplay/releases/latest"
+    with urllib.request.urlopen(api, timeout=20, context=tls_context()) as response:
+        return json.load(response)["tag_name"].lstrip("v")
+
+
+def run_online(root, facts, build, fetch=fetch_status, latest_release=None):
     errors, warnings, reached = [], [], 0
     urls = set(facts["links"].values())
     for name in PUBLIC_DOCS:
@@ -196,10 +203,8 @@ def run_online(root, facts, build, fetch=fetch_status):
             warnings.append(f"could not check ({detail}): {url}")
     if not reached:
         errors.append("no link could be checked: no network, or no root certificates")
-    api = "https://api.github.com/repos/sibawono/WiredDisplay/releases/latest"
     try:
-        with urllib.request.urlopen(api, timeout=20, context=tls_context()) as response:
-            tag = json.load(response)["tag_name"].lstrip("v")
+        tag = (latest_release or fetch_latest_release)()
         if tag != build["version"]:
             warnings.append(f"latest release is {tag}, the source is {build['version']} (normal between releases)")
     except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as error:

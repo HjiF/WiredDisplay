@@ -72,3 +72,36 @@ public struct DecodeBacklog: Sendable, Equatable {
         return now - oldest > maxAge
     }
 }
+
+/// Frames admitted for decoding, held by admission token until the decoder
+/// takes them. When a keyframe overtakes queued frames, `drop(below:)` frees
+/// them at once; before, each queued closure kept its frame until a stalled
+/// decoder reached it, so memory grew by one keyframe per request (audit CR-005).
+public struct PendingDecodeQueue<Element> {
+    private var items: [Int: Element] = [:]
+
+    public init() {}
+
+    /// Frames still held.
+    public var count: Int { items.count }
+
+    public mutating func insert(_ element: Element, token: Int) {
+        items[token] = element
+    }
+
+    /// The frame for `token`, or nil when it was skipped or flushed.
+    public mutating func take(_ token: Int) -> Element? {
+        items.removeValue(forKey: token)
+    }
+
+    /// Frees every frame admitted before `token`.
+    public mutating func drop(below token: Int) {
+        items = items.filter { $0.key >= token }
+    }
+
+    public mutating func removeAll() {
+        items.removeAll()
+    }
+}
+
+extension PendingDecodeQueue: Sendable where Element: Sendable {}

@@ -94,9 +94,15 @@ final class EncoderRateLimitsTests: XCTestCase {
         XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 25_000_000))
         XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 120_000_000))
 
-        // Continuous 60 Hz (16.67 ms) and 120 Hz (8.33 ms) motion: pipeline asynchronously.
+        // Continuous 60 Hz (16.67 ms) and 120 Hz (8.33 ms) motion: pipeline asynchronously on 4:2:0.
         XCTAssertTrue(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 16_666_667))
         XCTAssertTrue(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333))
+        XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: false), 3)
+
+        // Full 4:4:4 (Ultra) stays at depth 1 with sync CompleteFrames to prevent 3-frame queue buildup.
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 16_666_667, isFull444: true))
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333, isFull444: true))
+        XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: true), 1)
 
         // Idle flush delay stays safely above one frame interval at both 60 Hz and 120 Hz.
         XCTAssertGreaterThan(EncoderRateLimits.hevcIdleFlushDelay(fps: 60), 1.0 / 60.0)

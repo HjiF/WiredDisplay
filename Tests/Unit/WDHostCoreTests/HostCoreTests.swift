@@ -46,6 +46,7 @@ final class InputGateTests: XCTestCase {
 final class DisplaySpaceTests: XCTestCase {
     func testIPadAir13Sizes() {
         let sizes = DisplaySpace.modeSizes(panelWidth: 2732, panelHeight: 2048, hiDPI: true)
+        XCTAssertEqual(sizes[.largest], CGSize(width: 1024, height: 768))
         XCTAssertEqual(sizes[.larger], CGSize(width: 1174, height: 880))
         XCTAssertEqual(sizes[.native], CGSize(width: 1366, height: 1024))
         XCTAssertEqual(sizes[.more], CGSize(width: 1536, height: 1152))
@@ -55,10 +56,54 @@ final class DisplaySpaceTests: XCTestCase {
     func testLargerMatchesNative2xUnderIPadOSMoreSpaceZoom() {
         let sizes = DisplaySpace.modeSizes(panelWidth: 3180, panelHeight: 2384, hiDPI: true)
         XCTAssertEqual(sizes[.larger], CGSize(width: 1366, height: 1024))
+        let portraitAir = DisplaySpace.modeSizes(panelWidth: 2384, panelHeight: 3180, hiDPI: true)
+        XCTAssertEqual(portraitAir[.larger], CGSize(width: 1024, height: 1366))
+
+        // iPad Pro 13" (M4/M5) in iPadOS Display Zoom: More Space reports 3200x2400 / 2400x3200;
+        // Larger must snap exactly to the 2752x2064 (1376x1032 pt) physical panel, not 1374x1030.
+        let landscapeM4 = DisplaySpace.modeSizes(panelWidth: 3200, panelHeight: 2400, hiDPI: true)
+        XCTAssertEqual(landscapeM4[.larger], CGSize(width: 1376, height: 1032))
+        let portraitM4 = DisplaySpace.modeSizes(panelWidth: 2400, panelHeight: 3200, hiDPI: true)
+        XCTAssertEqual(portraitM4[.larger], CGSize(width: 1032, height: 1376))
+        XCTAssertEqual(DisplaySpace.matching(points: CGSize(width: 1032, height: 1376),
+                                             panelWidth: 2400, panelHeight: 3200, hiDPI: true), .larger)
+
+        // 11-inch iPads in iPadOS Display Zoom: More Space snap 1:1 to physical panels in both orientations.
+        let pro11M4Land = DisplaySpace.modeSizes(panelWidth: 2816, panelHeight: 1940, hiDPI: true)
+        XCTAssertEqual(pro11M4Land[.larger], CGSize(width: 1210, height: 834))
+        let pro11M4Port = DisplaySpace.modeSizes(panelWidth: 1940, panelHeight: 2816, hiDPI: true)
+        XCTAssertEqual(pro11M4Port[.larger], CGSize(width: 834, height: 1210))
+
+        let pro11M2Land = DisplaySpace.modeSizes(panelWidth: 2778, panelHeight: 1940, hiDPI: true)
+        XCTAssertEqual(pro11M2Land[.native], CGSize(width: 1389, height: 970))
+        XCTAssertEqual(pro11M2Land[.larger], CGSize(width: 1194, height: 834))
+        let pro11M2Port = DisplaySpace.modeSizes(panelWidth: 1940, panelHeight: 2778, hiDPI: true)
+        XCTAssertEqual(pro11M2Port[.larger], CGSize(width: 834, height: 1194))
+
+        let air11Land = DisplaySpace.modeSizes(panelWidth: 2746, panelHeight: 1908, hiDPI: true)
+        XCTAssertEqual(air11Land[.native], CGSize(width: 1373, height: 954))
+        XCTAssertEqual(air11Land[.larger], CGSize(width: 1180, height: 820))
+        let air11Port = DisplaySpace.modeSizes(panelWidth: 1908, panelHeight: 2746, hiDPI: true)
+        XCTAssertEqual(air11Port[.larger], CGSize(width: 820, height: 1180))
+
+        // iPad mini 6 / A17 Pro (2266x1488 @2x = 1133x744 pt) has an odd point long side;
+        // Default must stay exact 1133x744 (2266x1488 px) rather than rounding up to 1134x744 (2268x1488 px).
+        let miniLand = DisplaySpace.modeSizes(panelWidth: 2266, panelHeight: 1488, hiDPI: true)
+        XCTAssertEqual(miniLand[.native], CGSize(width: 1133, height: 744))
+        let miniPort = DisplaySpace.modeSizes(panelWidth: 1488, panelHeight: 2266, hiDPI: true)
+        XCTAssertEqual(miniPort[.native], CGSize(width: 744, height: 1133))
+        XCTAssertEqual(DisplaySpace.matching(points: CGSize(width: 1133, height: 744),
+                                             panelWidth: 2266, panelHeight: 1488, hiDPI: true), .native)
+
+        // iPad mini (A20 Pro): 2316x1512 @2x = 1158x756 pt.
+        let miniA20 = DisplaySpace.modeSizes(panelWidth: 2316, panelHeight: 1512, hiDPI: true)
+        XCTAssertEqual(miniA20[.native], CGSize(width: 1158, height: 756))
+
         XCTAssertEqual(DisplaySpace.native.wireID, 0)
         XCTAssertEqual(DisplaySpace.more.wireID, 1)
         XCTAssertEqual(DisplaySpace.most.wireID, 2)
         XCTAssertEqual(DisplaySpace.larger.wireID, 3)
+        XCTAssertEqual(DisplaySpace.largest.wireID, 4)
         for space in DisplaySpace.allCases {
             XCTAssertEqual(DisplaySpace(wireID: space.wireID), space)
         }
@@ -96,6 +141,19 @@ final class DisplaySpaceTests: XCTestCase {
 }
 
 final class CaptureSizingTests: XCTestCase {
+    func testExpandedBackingUsesKnownPhysicalPanelWithoutChangingDesktop() {
+        let panel = DisplaySpace.physicalPanelSize(panelWidth: 3180, panelHeight: 2384, hiDPI: true)
+        XCTAssertEqual(panel, CGSize(width: 2732, height: 2048))
+        XCTAssertEqual(DisplaySpace.physicalPanelSize(panelWidth: 2384, panelHeight: 3180, hiDPI: true),
+                       CGSize(width: 2048, height: 2732))
+        XCTAssertNil(DisplaySpace.physicalPanelSize(panelWidth: 3180, panelHeight: 2384, hiDPI: false))
+        XCTAssertNil(DisplaySpace.physicalPanelSize(panelWidth: 2266, panelHeight: 1488, hiDPI: true))
+        let backing = CGSize(width: 3180, height: 2384)
+        XCTAssertEqual(CaptureSizing.size(panel: panel!, framebuffer: backing, ownDownscale: true, wantsBGRA: true), backing)
+        XCTAssertEqual(CaptureSizing.encodeSize(panel: panel!, framebuffer: backing, ownDownscale: true), panel!)
+        XCTAssertEqual(CaptureSizing.size(panel: panel!, framebuffer: backing, ownDownscale: true, wantsBGRA: false), panel!)
+    }
+
     private let panel = CGSize(width: 2732, height: 2048)
 
     func testLargerFramebufferIsCapturedWhole() {

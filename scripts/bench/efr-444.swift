@@ -6,7 +6,12 @@ import Foundation
 import VideoToolbox
 // Same frames, same 60 fps timestamps, same bitrate cap as production. Only ExpectedFrameRate differs.
 // usage: efr <expectedFPS> <mbps> <frames>
-let efr = Int(CommandLine.arguments[1])!, mbps = Int(CommandLine.arguments[2])!, N = Int(CommandLine.arguments[3])!
+// CR-024: reject bad arguments instead of trapping; at least 61 frames so the warm-up leaves a sample.
+let args = CommandLine.arguments.dropFirst().compactMap { Int($0) }
+guard CommandLine.arguments.count == 4, args.count == 3, args[0] > 0, args[1] > 0, args[2] > 60 else {
+  print("usage: efr <expectedFPS> <Mbps> <frames>  (all positive; frames > 60, the warm-up)"); exit(2)
+}
+let efr = args[0], mbps = args[1], N = args[2]
 let W = 2732, H = 2048, bps = mbps * 1_000_000
 var so: VTCompressionSession?
 guard VTCompressionSessionCreate(allocator: nil, width: Int32(W), height: Int32(H), codecType: kCMVideoCodecType_HEVC,
@@ -41,13 +46,16 @@ for i in 0..<N {
 }
 VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
 let b = bytes.dropFirst(60), l = lat.dropFirst(60).sorted()
+guard !l.isEmpty, !samples.isEmpty else { print("too few encoded frames after the 60-frame warm-up (\(bytes.count) in all)"); exit(1) }
 let avg = b.reduce(0, +) / max(1, b.count)
 print(String(format: "EFR %3d cap %3d Mbps: frames %d, avg %4d KB/frame (= %.0f Mbps at 60 fps), encode p50 %.1f p95 %.1f ms", efr, mbps, bytes.count, avg / 1024, Double(avg) * 8 * 60 / 1e6, l[l.count / 2], l[l.count * 95 / 100]))
 
 // Decode everything in order; luma and chroma PSNR against the source, after a 60-frame warm-up.
 var ds: VTDecompressionSession?
-VTDecompressionSessionCreate(allocator: nil, formatDescription: CMSampleBufferGetFormatDescription(samples[0].1)!, decoderSpecification: nil,
-  imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: pf] as CFDictionary, outputCallback: nil, decompressionSessionOut: &ds)
+guard let fmt = CMSampleBufferGetFormatDescription(samples[0].1),
+      VTDecompressionSessionCreate(allocator: nil, formatDescription: fmt, decoderSpecification: nil,
+        imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: pf] as CFDictionary, outputCallback: nil,
+        decompressionSessionOut: &ds) == noErr, ds != nil else { print("decoder create failed"); exit(1) }
 var se = [0.0, 0.0], cnt = [0.0, 0.0], used = 0, bad = 0
 for (i, sb) in samples {
   VTDecompressionSessionDecodeFrame(ds!, sampleBuffer: sb, flags: [], infoFlagsOut: nil) { st, _, img, _, _ in
@@ -63,5 +71,6 @@ for (i, sb) in samples {
     CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(d, .readOnly)
   }
 }
+guard used > 0 else { print("no decoded frames to compare (decode errors \(bad))"); exit(1) }
 func psnr(_ p: Int) -> Double { 10 * log10(1023.0 * 1023.0 / max(se[p] / cnt[p], 1e-9)) }
 print(String(format: "   PSNR luma %.2f dB, chroma %.2f dB over %d frames, decode errors %d", psnr(0), psnr(1), used, bad))

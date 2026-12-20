@@ -35,6 +35,9 @@ final class InputInjector: @unchecked Sendable {
     private let source = CGEventSource(stateID: .hidSystemState)
     private var heldButton: PointerButton = .none
     private var lastPoint: CGPoint?
+    private var activeCorner: DisplayCorner?
+    private var cornerNudgeWork: DispatchWorkItem?
+    private var lastHotCornerFire: TimeInterval = 0
     private var lastDown: (time: TimeInterval, point: CGPoint, button: PointerButton, count: Int64)?
     private var scrollRemainder = CGPoint.zero
     private var windowStart: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -170,7 +173,7 @@ final class InputInjector: @unchecked Sendable {
             switch phase {
             case .move:
                 guard withinRateLimit() else { return }
-                move(to: point)
+                move(to: point, in: bounds)
             case .down:
                 press(button, at: point)
                 trace("posted \(button) down", point)
@@ -179,6 +182,7 @@ final class InputInjector: @unchecked Sendable {
                 trace("posted \(button) up", point)
             }
         case .stylus(let phase, let x, let y, let pressure):
+            cancelCornerNudge()
             let point = clamp(CGPoint(x: bounds.minX + CGFloat(x) * bounds.width,
                                       y: bounds.minY + CGFloat(y) * bounds.height), to: bounds)
             switch phase {
@@ -300,6 +304,7 @@ final class InputInjector: @unchecked Sendable {
     }
 
     func releaseAll() {
+        cancelCornerNudge()
         firePendingUp()
         releaseKeys()
         endOpenGestures()
@@ -352,16 +357,64 @@ final class InputInjector: @unchecked Sendable {
 
     // MARK: pointer
 
-    private func move(to point: CGPoint) {
+    private func cancelCornerNudge() {
+        cornerNudgeWork?.cancel()
+        cornerNudgeWork = nil
+        activeCorner = nil
+    }
+
+    private func move(to point: CGPoint, in bounds: CGRect) {
+        let delta = PointerDelta.compute(
+            from: lastPoint,
+            to: point,
+            in: bounds,
+            allowCornerPressure: heldButton == .none
+        )
         lastPoint = point
+        let rawDelta = (delta.dx, delta.dy)
         switch heldButton {
-        case .left: post(.leftMouseDragged, at: point, button: .left, clickState: 1)
-        case .right: post(.rightMouseDragged, at: point, button: .right, clickState: 1)
-        case .none: post(.mouseMoved, at: point, button: .none, clickState: 0)
+        case .left:
+            cancelCornerNudge()
+            post(.leftMouseDragged, at: point, button: .left, clickState: 1, delta: rawDelta)
+        case .right:
+            cancelCornerNudge()
+            post(.rightMouseDragged, at: point, button: .right, clickState: 1, delta: rawDelta)
+        case .none:
+            post(.mouseMoved, at: point, button: .none, clickState: 0, delta: rawDelta)
+            handleCornerNudge(corner: delta.corner, at: point, in: bounds)
         }
     }
 
+    /// Triggers the configured macOS Hot Corner after a brief 80 ms dwell when the
+    /// mouse/trackpad enters a corner. Uses a 12 pt exit hysteresis + 0.6 s cooldown
+    /// so resting or jittering in the corner never double-fires.
+    private func handleCornerNudge(corner: DisplayCorner?, at point: CGPoint, in bounds: CGRect) {
+        if let active = activeCorner {
+            // Stay latched while pointer remains within 12 pt of the same corner.
+            if PointerDelta.detectCorner(at: point, in: bounds, tolerance: 12) == active {
+                return
+            }
+            cancelCornerNudge()
+        }
+        guard let corner else { return }
+        activeCorner = corner
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isEnabled(), self.heldButton == .none,
+                  self.activeCorner == corner else { return }
+            self.cornerNudgeWork = nil
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastHotCornerFire >= 0.6 else { return }
+            self.lastHotCornerFire = now
+            self.post(.mouseMoved, at: point, button: .none, clickState: 0, delta: corner.outwardDelta)
+            let modifiers = self.flags.rawValue | CGEventSource.flagsState(.hidSystemState).rawValue
+            HotCornerBridge.trigger(corner: corner, modifiers: modifiers)
+        }
+        cornerNudgeWork = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
+    }
+
     private func press(_ button: PointerButton, at point: CGPoint) {
+        cancelCornerNudge()
         if heldButton != .none { releaseAll() } // never two buttons held
         lastPoint = point
         let now = ProcessInfo.processInfo.systemUptime
@@ -413,7 +466,7 @@ final class InputInjector: @unchecked Sendable {
         let cursor = CGEvent(source: nil)?.location ?? .zero
         if !bounds.contains(cursor) {
             let target = lastPoint.map { clamp($0, to: bounds) } ?? CGPoint(x: bounds.midX, y: bounds.midY)
-            move(to: target)
+            move(to: target, in: bounds)
         }
         // Accumulate sub-point deltas so slow scrolls still move (finding 8).
         scrollRemainder.x += dx
@@ -436,7 +489,7 @@ final class InputInjector: @unchecked Sendable {
             scrollRemainder = .zero
             let cursor = CGEvent(source: nil)?.location ?? .zero
             if !bounds.contains(cursor) {
-                move(to: lastPoint.map { clamp($0, to: bounds) } ?? CGPoint(x: bounds.midX, y: bounds.midY))
+                move(to: lastPoint.map { clamp($0, to: bounds) } ?? CGPoint(x: bounds.midX, y: bounds.midY), in: bounds)
             }
         }
         scrollRemainder.x += dx
@@ -474,12 +527,17 @@ final class InputInjector: @unchecked Sendable {
         gestures.note(momentum: momentum)
     }
 
-    private func post(_ type: CGEventType, at point: CGPoint, button: PointerButton, clickState: Int64, pressure: Double? = nil) {
+    private func post(_ type: CGEventType, at point: CGPoint, button: PointerButton, clickState: Int64,
+                      pressure: Double? = nil, delta: (dx: Int64, dy: Int64)? = nil) {
         let mouseButton: CGMouseButton = button == .right ? .right : .left
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point,
                                   mouseButton: mouseButton) else {
             Log.warn("INPUT CGEvent creation failed for type \(type.rawValue)")
             return
+        }
+        if let delta {
+            event.setIntegerValueField(.mouseEventDeltaX, value: delta.dx)
+            event.setIntegerValueField(.mouseEventDeltaY, value: delta.dy)
         }
         if clickState > 0 { event.setIntegerValueField(.mouseEventClickState, value: clickState) }
         if let pressure {
@@ -586,6 +644,12 @@ final class InputInjector: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard self.heldKeys.contains(usage), self.isEnabled() else { return self.stopRepeat() }
+            // Locked, asleep or another session: no repeats, even before the
+            // power change reaches this queue (CL-015).
+            guard self.power().allowsInput else {
+                self.stopRepeat()
+                return self.releaseKeys()
+            }
             self.postKey(virtualKey, down: true, usage: usage, autorepeat: true)
         }
         timer.resume()

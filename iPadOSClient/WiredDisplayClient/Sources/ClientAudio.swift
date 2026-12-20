@@ -111,7 +111,7 @@ final class ClientAudio {
         speakerOn = speaker
         microphoneOn = microphone
         guard speaker || microphone else {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            Self.releaseAudioSession()
             return
         }
         do {
@@ -123,6 +123,8 @@ final class ClientAudio {
                 try session.setCategory(.playAndRecord, mode: .videoChat,
                                         options: [.defaultToSpeaker, .allowBluetoothHFP])
             } else {
+                // `.default` keeps Apple's flat reference voicing so our DSP controls bass/mid/treble
+                // cleanly without `.moviePlayback`'s V-shape bass+treble stack.
                 try session.setCategory(.playback, mode: .default, options: [])
             }
             try session.setPreferredSampleRate(SessionConstants.audioSampleRate)
@@ -188,8 +190,17 @@ final class ClientAudio {
         }
     }
 
+    /// Gives the audio session back so other apps' playback resumes.
+    private static func releaseAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// Terminal failure: clean up like an explicit off, including the audio
+    /// session activated before the engine failed (CR-013). Transient retries
+    /// (`scheduleRestart`) keep the session.
     private func fail(_ reason: String) {
         teardown()
+        Self.releaseAudioSession()
         speakerOn = false
         microphoneOn = false
         onError?("Audio: \(reason)")
@@ -320,6 +331,11 @@ final class ClientAudio {
         /// Sender thread: drains up to `maxChunkFrames` into `drainScratch`.
         private func drain() -> Int {
             os_unfair_lock_lock(lock)
+            // Stopped meanwhile: no more microphone audio leaves the iPad (CR-012).
+            guard running else {
+                os_unfair_lock_unlock(lock)
+                return 0
+            }
             let frames = min(count, maxChunkFrames)
             guard frames > 0 else {
                 signaled = false
@@ -386,7 +402,7 @@ final class ClientAudio {
             let outFrames = Int(outputBuffer.frameLength)
             var lastPacket: AudioPacket?
             var countSent = 0
-            while offset < outFrames {
+            while offset < outFrames, isRunning {
                 let n = min(outFrames - offset, SessionConstants.maxAudioFramesPerPacket)
                 let packet = AudioPacket(channels: SessionConstants.microphoneChannels,
                                          samples: PCM.interleave([UnsafePointer(outData[0] + offset)], frames: n))
@@ -402,9 +418,18 @@ final class ClientAudio {
             }
         }
 
+        private var isRunning: Bool {
+            os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
+            return running
+        }
+
+        /// Stops sending and discards buffered microphone audio (CR-012).
         func stopSender() {
             os_unfair_lock_lock(lock)
             running = false
+            readFrame = 0
+            writeFrame = 0
+            count = 0
             signaled = true
             os_unfair_lock_unlock(lock)
             wake.signal()

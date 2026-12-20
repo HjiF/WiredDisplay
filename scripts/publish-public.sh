@@ -1,6 +1,7 @@
 #!/bin/bash
 # Publishes local main to GitHub as one scrubbed commit (AGENTS.md, publishing procedure):
-# main minus docs/evidence, scanned for personal identifiers, authored by the noreply identity.
+# main minus docs/evidence and AndroidClient, scanned for personal identifiers, authored by the
+# noreply identity. The Android client is developed locally only while it is on hold (P-052).
 # usage: scripts/publish-public.sh "commit message" [--yes]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,7 +21,7 @@ INDEX_DIR="$(mktemp -d)"
 trap 'rm -rf "$INDEX_DIR"' EXIT
 INDEX="$INDEX_DIR/index"
 GIT_INDEX_FILE="$INDEX" git read-tree main
-GIT_INDEX_FILE="$INDEX" git rm -r -q --cached --ignore-unmatch docs/evidence
+GIT_INDEX_FILE="$INDEX" git rm -r -q --cached --ignore-unmatch docs/evidence AndroidClient
 TREE="$(GIT_INDEX_FILE="$INDEX" git write-tree)"
 
 HITS="$(git grep -n -I -i -E "$RX" "$TREE" -- . \

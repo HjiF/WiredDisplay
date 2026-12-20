@@ -55,7 +55,14 @@ final class EchoServer: @unchecked Sendable {
     func snapshot() -> EchoStats { stats.withLock { $0 } }
 
     func start() {
-        queue.async { [self] in
+        queue.async { [self] in startOnQueue() }
+    }
+
+    /// Runs on `queue`. The retry calls it directly, so no stop can slip in between
+    /// the retry's check and the new listener (CR-026).
+    private func startOnQueue() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        do {
             guard listener == nil else { return }
             let parameters = NWParameters.tcp
             guard let port = NWEndpoint.Port(rawValue: Self.port) else {
@@ -119,7 +126,7 @@ final class EchoServer: @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, self.restartPending else { return }
                 self.restartPending = false
-                self.start()
+                self.startOnQueue()
             }
         case .cancelled:
             stats.withLock { $0.listener = "stopped" }

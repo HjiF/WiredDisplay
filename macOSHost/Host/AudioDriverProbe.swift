@@ -22,6 +22,30 @@ enum AudioDriverProbe {
     /// Forget the kept answer, so the next panel refresh reads it again.
     static func invalidate() { cached = nil }
 
+    /// True when all four AudioDriverKit virtual audio devices are present in Core Audio.
+    static func driverKitDevicesLoaded() -> Bool {
+        WiredAudioDevice.allCases.allSatisfy { (try? AudioDevices.find($0, backend: .driverKit)) != nil }
+    }
+
+    /// Dual-backend status combining the legacy HAL plug-in probe (unchanged) with
+    /// the opt-in AudioDriverKit system extension state and version metadata (K-010 M1 & M2).
+    static func backendsStatus(
+        selectedBackend: AudioDriverBackend = .hal,
+        activeStreamingBackend: AudioDriverBackend? = nil
+    ) -> AudioBackendsStatus {
+        let hal = current()
+        let manager = AudioExtensionManager.shared
+        let dextStatus = manager.status(devicesLoadedInCoreAudio: driverKitDevicesLoaded())
+        return AudioBackendsStatus(
+            hal: hal,
+            driverKit: dextStatus,
+            driverKitBundledVersion: manager.bundledVersion,
+            driverKitActiveVersion: manager.activeVersion,
+            selectedBackend: selectedBackend,
+            activeStreamingBackend: activeStreamingBackend
+        )
+    }
+
     private static func read() -> AudioDriverSetup {
         let installed = FileManager.default.fileExists(atPath: installedPath)
         let loaded = WiredAudioDevice.allCases.contains { (try? AudioDevices.find($0)) != nil }

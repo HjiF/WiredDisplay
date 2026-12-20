@@ -42,6 +42,8 @@ final class ConnectionModel {
     var proBitrateAvailable = false
     /// When true, the Mac host asked to hide the floating Controls circle while streaming.
     var controlsButtonHidden = false
+    /// Layer 2 Wi-Fi congestion scale percent (100 = native, 75, 60).
+    var streamScalePercent = 100
     /// Host-reported Live Performance telemetry (~1 Hz).
     var hostFPS: Double = 0
     var hostEncodeMs: Double?
@@ -51,9 +53,20 @@ final class ConnectionModel {
     var hostTransport: String?
     var speakerOn = false
     var microphoneOn = false
+    /// Turned on for the next Mac; starts when it connects (P-057).
+    var microphonePending = false
     /// Set while an unknown Mac waits for the user to confirm pairing (D-023).
     var pairingCode: String?
     var pairedMacs: [TrustStore.TrustedPeer] = []
+    /// K-026 multi-Mac switcher state (all derived from `TargetMacPolicy`).
+    var connectedMacFingerprint: String?
+    var targetMacFingerprint: String?
+    var fallbackMacFingerprint: String?
+    var isPairingNewMac = false
+    var switchTimedOut = false
+    var pairRedirectMacFingerprint: String?
+    var removeMacError: String?
+    var peerAvailability: [String: PeerAvailability] = [:]
     /// Brightness indicator (D-033): the value and a token that changes on
     /// every Mac-driven change, so the overlay can hide after a moment.
     var brightnessHUD: (value: Float, token: Int)?
@@ -72,6 +85,8 @@ final class ConnectionModel {
     var macMuted = false
     /// iPad front camera (FaceTime / Center Stage) webcam state.
     var cameraOn = false
+    /// Turned on for the next Mac; starts when it connects (P-057).
+    var cameraPending = false
     var cameraCenterStage = true
     var cameraCenterStageSupported = false
     /// Non-nil while the Mac is at the Lock Screen waiting for Touch ID / Face ID unlock.
@@ -138,6 +153,9 @@ final class ClientSession: @unchecked Sendable {
     private var connectedUptime: TimeInterval = 0
     /// D-023: this iPad's identity and the Macs it trusts (Keychain).
     let trust = TrustStore(keychainService: "dev.wireddisplay.client")
+    /// K-026: pure target-locking & verified availability state machine (confined to `queue`).
+    private var targetPolicy = TargetMacPolicy(pairedCount: 0)
+    private var switchTimeoutWork: DispatchWorkItem?
     private var channel: SecureChannel?
     /// The Mac proved its identity but the user has not confirmed it yet.
     private var pendingPeer: SecureChannel.Peer?
@@ -162,7 +180,8 @@ final class ClientSession: @unchecked Sendable {
     /// Any queue: Mac requested an immediate camera IDR keyframe.
     var onCameraKeyframeRequest: (() -> Void)?
     /// Main queue: a Mac session started (its hello arrived) or ended.
-    var onMacSession: ((_ connected: Bool) -> Void)?
+    /// The fingerprint of the Mac whose session started, or nil when it ended.
+    var onMacSession: ((_ macFingerprint: String?) -> Void)?
     /// False while the app is in the background with audio running (D-018).
     private var videoActive = true
     /// Active Lock Screen challenge ID (for restoring the Unlock pill if user cancels Touch ID while still locked).
@@ -218,7 +237,10 @@ final class ClientSession: @unchecked Sendable {
         self.renderer = renderer
         self.hello = hello
         self.speakerSink = speakerSink
+        let initialPeers = trust.peers
+        self.targetPolicy = TargetMacPolicy(pairedCount: initialPeers.count)
         refreshPairedMacs()
+        syncPolicyToModel(peers: initialPeers)
     }
 
     /// The user answered the pairing prompt for the current connection.
@@ -242,7 +264,166 @@ final class ClientSession: @unchecked Sendable {
     func forgetPairedMacs() {
         queue.async { [self] in
             trust.forgetAllPeers()
+            targetPolicy = TargetMacPolicy(pairedCount: 0)
+            cancelSwitchTimeout()
             refreshPairedMacs()
+            syncPolicyToModel()
+        }
+    }
+
+    // MARK: - K-026 Multi-Mac Switching & Removal
+
+    /// Explicitly select a paired Mac to connect or switch to without closing WiredDisplayHost on any Mac.
+    func selectMac(fingerprint: String) {
+        queue.async { [self] in
+            ui {
+                $0.pairRedirectMacFingerprint = nil
+                $0.removeMacError = nil
+                $0.switchTimedOut = false
+            }
+            if trustedPeer?.fingerprint == fingerprint, connection != nil {
+                targetPolicy.didConnect(fingerprint: fingerprint, transport: activeIsUSB ? .usb : .wifi)
+                cancelSwitchTimeout()
+                syncPolicyToModel()
+                return
+            }
+            targetPolicy.selectMac(fingerprint: fingerprint)
+            if connection != nil {
+                endConnection(reason: "switching Mac", sendBye: true)
+            }
+            startSwitchTimeout(for: fingerprint)
+            syncPolicyToModel()
+        }
+    }
+
+    /// Enter USB-C-only pairing mode for a new Mac while keeping all existing paired Macs intact.
+    func beginConnectNewMac() {
+        queue.async { [self] in
+            ui {
+                $0.pairRedirectMacFingerprint = nil
+                $0.removeMacError = nil
+                $0.switchTimedOut = false
+            }
+            cancelSwitchTimeout()
+            targetPolicy.beginPairNewOverUSB()
+            if connection != nil {
+                endConnection(reason: "pairing new Mac over USB-C", sendBye: true)
+            }
+            syncPolicyToModel()
+        }
+    }
+
+    /// Cancel switching or Connect a New Mac; restores prior Mac A explicitly if still paired (PM #1).
+    func cancelMacSwitchOrPairing() {
+        queue.async { [self] in
+            cancelSwitchTimeout()
+            ui {
+                $0.pairRedirectMacFingerprint = nil
+                $0.switchTimedOut = false
+            }
+            let paired = Set(trust.peers.map(\.fingerprint))
+            targetPolicy.cancelSelection(pairedFingerprints: paired)
+            if pendingPeer != nil {
+                endConnection(reason: "pairing cancelled on the iPad", sendBye: true)
+            }
+            syncPolicyToModel()
+        }
+    }
+
+    /// Remove a single paired Mac permanently (Keychain-first; keeps UI state consistent on failure, PM #3).
+    func removePairedMac(fingerprint: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        queue.async { [self] in
+            do {
+                _ = try trust.remove(fingerprint: fingerprint)
+            } catch {
+                ClientLog.write("failed to remove paired Mac \(fingerprint): \(error)")
+                ui { $0.removeMacError = "Couldn't remove this Mac. Try again." }
+                if let completion { Task { @MainActor in completion(false) } }
+                return
+            }
+            if trustedPeer?.fingerprint == fingerprint || pendingPeer?.fingerprint == fingerprint {
+                endConnection(reason: "unpaired", sendBye: true)
+            }
+            let remaining = trust.peers
+            targetPolicy.didRemoveMac(fingerprint: fingerprint, remainingCount: remaining.count)
+            cancelSwitchTimeout()
+            ui {
+                $0.pairedMacs = remaining
+                $0.removeMacError = nil
+                $0.switchTimedOut = false
+                $0.pairRedirectMacFingerprint = nil
+            }
+            syncPolicyToModel(peers: remaining)
+            if let completion { Task { @MainActor in completion(true) } }
+        }
+    }
+
+    /// Rename a saved Mac locally in TrustStore (persists across relaunch).
+    func renamePairedMac(fingerprint: String, to name: String) {
+        queue.async { [self] in
+            trust.rename(fingerprint: fingerprint, to: name)
+            let updated = trust.peers
+            ui { $0.pairedMacs = updated }
+            syncPolicyToModel(peers: updated)
+        }
+    }
+
+    /// Refreshes TTL-bounded verified peer availability on the UI.
+    func refreshPeerAvailability() {
+        queue.async { [self] in
+            syncPolicyToModel()
+        }
+    }
+
+    private func startSwitchTimeout(for fingerprint: String) {
+        cancelSwitchTimeout()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard case let .specific(wanted, _) = self.targetPolicy.target,
+                  wanted == fingerprint,
+                  self.targetPolicy.connectedFingerprint != fingerprint else { return }
+            self.ui { $0.switchTimedOut = true }
+        }
+        switchTimeoutWork = work
+        queue.asyncAfter(deadline: .now() + 12.0, execute: work)
+    }
+
+    private func cancelSwitchTimeout() {
+        switchTimeoutWork?.cancel()
+        switchTimeoutWork = nil
+    }
+
+    private func syncPolicyToModel(peers: [TrustStore.TrustedPeer]? = nil) {
+        let allPeers = peers ?? trust.peers
+        let now = Date()
+        var avail: [String: PeerAvailability] = [:]
+        for p in allPeers {
+            avail[p.fingerprint] = targetPolicy.availability(for: p.fingerprint, now: now)
+        }
+        let connectedFP = targetPolicy.connectedFingerprint
+        let targetFP: String?
+        let fallbackFP: String?
+        let pairingNew: Bool
+        switch targetPolicy.target {
+        case .auto, .idle:
+            targetFP = nil
+            fallbackFP = nil
+            pairingNew = false
+        case let .specific(fp, fb):
+            targetFP = fp
+            fallbackFP = fb
+            pairingNew = false
+        case let .pairNewOverUSB(prev):
+            targetFP = nil
+            fallbackFP = prev
+            pairingNew = true
+        }
+        ui {
+            $0.connectedMacFingerprint = connectedFP
+            $0.targetMacFingerprint = targetFP
+            $0.fallbackMacFingerprint = fallbackFP
+            $0.isPairingNewMac = pairingNew
+            $0.peerAvailability = avail
         }
     }
 
@@ -270,6 +451,25 @@ final class ClientSession: @unchecked Sendable {
             ClientLog.write("panel now \(width)x\(height) (\(height > width ? "portrait" : "landscape"))")
             guard let connection, peerHello != nil else { return }
             send(stream: .control, payload: SessionCodec.encode(.panelSize(width: width, height: height)), on: connection)
+        }
+    }
+
+    /// Layer 1 Adaptive Viewport: reports the iPad window's pixel dimensions, scale, and
+    /// fullscreen state to the host. Older hosts safely ignore `.viewportSize` via unknown-tag handling.
+    func setViewportSize(width: UInt32, height: UInt32, scale: UInt8, isFullscreen: Bool) {
+        queue.async { [self] in
+            let evenW = max(2, width & ~1)
+            let evenH = max(2, height & ~1)
+            if isFullscreen {
+                hello.pixelWidth = evenW
+                hello.pixelHeight = evenH
+                hello.scale = max(scale, 1)
+            }
+            guard let connection, peerHello != nil else { return }
+            ClientLog.write("viewport now \(evenW)x\(evenH)@\(scale)x (\(isFullscreen ? "fullscreen" : "windowed"))")
+            send(stream: .control,
+                 payload: SessionCodec.encode(.viewportSize(width: evenW, height: evenH, scale: max(scale, 1), isFullscreen: isFullscreen)),
+                 on: connection)
         }
     }
 
@@ -560,9 +760,11 @@ final class ClientSession: @unchecked Sendable {
         parser = FrameParser()
         validator = nil
         peerHello = nil
+        macClipboardOn = false // CL-016: the next Mac says its own setting
         config = nil
         format = nil
         formatSets = []
+        decodeFailures.reset()
         outstandingSends = 0
         cameraGate.reset()
         cameraKeyframeBackoff = 250_000_000
@@ -588,7 +790,11 @@ final class ClientSession: @unchecked Sendable {
                     } ?? false
                     ClientLog.write("Wi-Fi path: \(direct ? "direct (peer-to-peer)" : "through the router") via \(names), local \(path?.localEndpoint.map { "\($0)" } ?? "?")")
                 }
-                self.ui { $0.phase = .connecting; $0.hostNotice = nil }
+                // In multi-Mac `.idle` mode, verify the incoming peer silently (to update Available status)
+                // without flashing `.connecting` on the UI before the user taps a Mac card.
+                if self.targetPolicy.target != .idle {
+                    self.ui { $0.phase = .connecting; $0.hostNotice = nil }
+                }
                 // Handshake first (D-023); our hello follows once we trust the Mac.
                 self.send(stream: .control, payload: channel.authHelloPayload, on: incoming)
                 self.receive(on: incoming)
@@ -629,12 +835,17 @@ final class ClientSession: @unchecked Sendable {
         watchdog?.cancel()
         watchdog = nil
         guard let current = connection else { return }
+        let endingFingerprint = trustedPeer?.fingerprint
         connection = nil
         channel = nil
         pendingPeer = nil
         trustedPeer = nil
         pendingHostHello = nil
         activeLockscreenID = nil
+        if let endingFingerprint {
+            targetPolicy.didDisconnect(fingerprint: endingFingerprint)
+            syncPolicyToModel()
+        }
         if let incoming = incomingFile {
             try? incoming.handle.close()
             try? FileManager.default.removeItem(at: incoming.url)
@@ -645,7 +856,7 @@ final class ClientSession: @unchecked Sendable {
             outgoing.sem.signal()
         }
         current.stateUpdateHandler = nil
-        if sendBye, peerHello != nil, let wire = try? framer.frame(.control, payload: SessionCodec.encode(.bye(reason))) {
+        if sendBye, let wire = try? framer.frame(.control, payload: SessionCodec.encode(.bye(reason))) {
             current.send(content: Data(wire), completion: .contentProcessed { _ in current.cancel() })
         } else {
             current.cancel()
@@ -666,6 +877,7 @@ final class ClientSession: @unchecked Sendable {
             $0.pendingUnlock = nil
             $0.macLocked = false
             $0.controlsButtonHidden = false
+            $0.streamScalePercent = 100
             $0.liveFPS = 0
             $0.liveLatencyMs = nil
             $0.fileTransferProgress = nil
@@ -678,7 +890,7 @@ final class ClientSession: @unchecked Sendable {
         }
         ClientLog.write("connection ended (streaming \(wasStreaming)): \(reason)")
         let notifySession = onMacSession
-        DispatchQueue.main.async { notifySession?(false) }
+        DispatchQueue.main.async { notifySession?(nil) }
     }
 
     // MARK: receive
@@ -717,25 +929,49 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
-    /// The Mac proved its identity: pinned Macs connect at once; an unknown
-    /// Mac waits for the user (the code is shown on both screens).
+    /// The Mac proved its identity: enforce `TargetMacPolicy` before accepting or pairing.
     private func verified(_ peer: SecureChannel.Peer, on current: NWConnection) {
-        if trust.isTrusted(peer.identityKey) {
-            ClientLog.write("Mac authenticated: paired key \(peer.fingerprint)")
-            return becomeTrusted(peer, on: current)
+        let isTrusted = trust.isTrusted(peer.identityKey)
+        let transport: PeerTransport = activeIsUSB ? .usb : .wifi
+        let decision = targetPolicy.evaluateIncomingOffer(
+            fingerprint: peer.fingerprint,
+            isTrusted: isTrusted,
+            transport: transport
+        )
+        syncPolicyToModel()
+
+        switch decision {
+        case .accept:
+            if isTrusted {
+                ClientLog.write("Mac authenticated: paired key \(peer.fingerprint)")
+                return becomeTrusted(peer, on: current)
+            }
+            ClientLog.write("unknown Mac \(peer.fingerprint): asking the user (code \(peer.pairingCode))")
+            pendingPeer = peer
+            ui { $0.pairingCode = peer.pairingCode }
+
+        case .redirectToExistingCard(let existingFP):
+            ClientLog.write("already-paired Mac \(existingFP) connected over USB-C during Connect a New Mac; guiding user to its card")
+            ui { $0.pairRedirectMacFingerprint = existingFP }
+            endConnection(reason: "already paired", sendBye: true)
+
+        case .rejectWithBye(let reason):
+            ClientLog.write("declining Mac \(peer.fingerprint) (\(transport.rawValue)): \(reason)")
+            endConnection(reason: reason, sendBye: true)
         }
-        // First-time pairing needs the cable: on Wi-Fi anyone on the network could ask (audit SEC-01).
-        guard activeIsUSB else {
-            ClientLog.write("unknown Mac \(peer.fingerprint) over Wi-Fi refused: pair over USB-C first")
-            return endConnection(reason: "A new Mac pairs over the USB-C cable once; then Wi-Fi works for it", sendBye: false)
-        }
-        ClientLog.write("unknown Mac \(peer.fingerprint): asking the user (code \(peer.pairingCode))")
-        pendingPeer = peer
-        ui { $0.pairingCode = peer.pairingCode }
     }
 
     private func becomeTrusted(_ peer: SecureChannel.Peer, on current: NWConnection) {
         trustedPeer = peer
+        trust.touchLastConnected(peer.identityKey)
+        targetPolicy.didConnect(fingerprint: peer.fingerprint, transport: activeIsUSB ? .usb : .wifi)
+        cancelSwitchTimeout()
+        ui {
+            $0.switchTimedOut = false
+            $0.pairRedirectMacFingerprint = nil
+        }
+        refreshPairedMacs()
+        syncPolicyToModel()
         send(stream: .control, payload: SessionCodec.encode(.hello(hello)), on: current)
         if let host = pendingHostHello {
             pendingHostHello = nil
@@ -804,10 +1040,20 @@ final class ClientSession: @unchecked Sendable {
                 if config?.codec != streamConfig.codec || config?.pixelWidth != streamConfig.pixelWidth
                     || config?.pixelHeight != streamConfig.pixelHeight {
                     format = nil
+                    decodeFailures.reset()
                 }
                 config = streamConfig
+                let scale = Double(max(hello.scale, 1))
+                let pointLong = Double(max(streamConfig.pointWidth, streamConfig.pointHeight))
+                let pointShort = Double(min(streamConfig.pointWidth, streamConfig.pointHeight))
+                let panelLong = Double(max(hello.pixelWidth, hello.pixelHeight))
+                let panelShort = Double(min(hello.pixelWidth, hello.pixelHeight))
+                let inferredLargest = panelLong > 0 && panelShort > 0 && pointLong > 0 && pointShort > 0 &&
+                    abs(pointLong / pointShort - panelLong / panelShort) < 0.02 &&
+                    (pointLong * scale / panelLong) < 0.80
                 ui {
                     $0.streamConfig = streamConfig
+                    if inferredLargest { $0.displaySpace = 4 }
                     $0.phase = .streaming
                     $0.lastError = nil
                     $0.hostNotice = nil
@@ -844,6 +1090,10 @@ final class ClientSession: @unchecked Sendable {
                 }
             case .controlsButtonHidden(let hidden):
                 ui { $0.controlsButtonHidden = hidden }
+            case .viewportSize:
+                break
+            case .streamScale(let percent):
+                ui { $0.streamScalePercent = Int(percent) }
             case .volume(let level, let muted):
                 ui { $0.macVolume = level; $0.macMuted = muted }
                 if let apply = onMacVolume { DispatchQueue.main.async { MainActor.assumeIsolated { apply(level, muted) } } }
@@ -901,6 +1151,9 @@ final class ClientSession: @unchecked Sendable {
                 ui { $0.hostNotice = text.isEmpty ? nil : text }
             case .clipboardText(let text):
                 applyRemoteClipboard(text)
+            case .clipboardState(let enabled):
+                macClipboardOn = enabled
+                ClientLog.write("Mac Shared Clipboard \(enabled ? "on" : "off")")
             case .macLockState(let locked):
                 ui { $0.macLocked = locked }
             case .batteryStatus:
@@ -955,9 +1208,9 @@ final class ClientSession: @unchecked Sendable {
         }
     }
 
-    /// Ask the Mac to change its Display Space (0 = Default, 1 = More, 2 = Most, 3 = Larger).
+    /// Ask the Mac to change its Display Space (0 = Default, 1 = More, 2 = Most, 3 = Larger, 4 = Largest).
     func setDisplaySpace(_ index: Int) {
-        guard (0...3).contains(index) else { return }
+        guard (0...4).contains(index) else { return }
         queue.async { [self] in
             guard trustedPeer != nil, let connection else { return }
             send(stream: .control, payload: SessionCodec.encode(.displaySpace(UInt8(index))), on: connection)
@@ -1065,10 +1318,11 @@ final class ClientSession: @unchecked Sendable {
     }
 
     /// Sends local iPad clipboard text to the Mac (deduplicated against remote echo).
-    func sendLocalClipboardText(_ text: String) {
+    func sendLocalClipboardText(_ text: String, pasteboardTypes: [String]) {
         guard !text.isEmpty, text.utf8.count <= SessionConstants.maxClipboardBytes else { return }
         let hash = Data(SHA256.hash(data: Data(text.utf8)))
         queue.async { [self] in
+            guard ClipboardPrivacy.iPadMaySend(macSharedClipboardOn: macClipboardOn, pasteboardTypes: pasteboardTypes) else { return }
             guard hash != lastClipboardHash else { return }
             lastClipboardHash = hash
             guard let current = connection, trustedPeer != nil, peerHello != nil else { return }
@@ -1077,6 +1331,9 @@ final class ClientSession: @unchecked Sendable {
     }
 
     private var lastClipboardHash = Data()
+    /// Whether the Mac's Shared Clipboard is on, as the Mac last said (session
+    /// queue). Off until it says so, also with older Macs (CL-016).
+    private var macClipboardOn = false
 
     private func applyRemoteClipboard(_ text: String) {
         guard !text.isEmpty, text.utf8.count <= SessionConstants.maxClipboardBytes else { return }
@@ -1103,7 +1360,14 @@ final class ClientSession: @unchecked Sendable {
 
     /// Sends a local file (from `.fileImporter` or a temporary `PhotosPicker` `FileRepresentation`)
     /// in 48 KB chunks with bounded in-flight backpressure so video, input, mic, and camera stay responsive.
-    func sendFile(url: URL, displayName: String? = nil, deleteAfterSend: Bool = false) {
+    /// The Mac whose session is up now; a picker records it when it opens (CR-038).
+    func currentMacFingerprint() -> String? {
+        queue.sync { trustedPeer?.fingerprint }
+    }
+
+    /// - Parameter recipient: the Mac connected when the picker opened; nothing is
+    ///   sent if another Mac (or none) is connected when the transfer starts (CR-038).
+    func sendFile(url: URL, displayName: String? = nil, deleteAfterSend: Bool = false, recipient: RecipientBinding) {
         fileTransferQueue.async { [weak self] in
             defer { if deleteAfterSend { try? FileManager.default.removeItem(at: url) } }
             guard let self else { return }
@@ -1141,9 +1405,14 @@ final class ClientSession: @unchecked Sendable {
 
             var transferID: UInt32 = 0
             var activeConn: NWConnection?
+            var recipientChanged = false
             let ackSem = DispatchSemaphore(value: 0)
             self.queue.sync {
                 guard self.trustedPeer != nil, let conn = self.connection else { return }
+                guard recipient.allows(current: self.trustedPeer?.fingerprint) else {
+                    recipientChanged = true
+                    return
+                }
                 transferID = self.nextFileTransferID
                 self.nextFileTransferID &+= 1
                 if self.nextFileTransferID == 0 { self.nextFileTransferID = 1 }
@@ -1152,6 +1421,15 @@ final class ClientSession: @unchecked Sendable {
                 self.send(stream: .control,
                           payload: SessionCodec.encode(.fileStart(transferID: transferID, name: filename, totalBytes: size)),
                           on: conn)
+            }
+            if recipientChanged {
+                ClientLog.write("file transfer: Mac changed while picking \(filename); not sent")
+                self.ui {
+                    $0.fileTransferStatus = "Not sent: the Mac changed"
+                    $0.fileTransferProgress = nil
+                }
+                self.showFileToast(kind: .error, title: "Not Sent", detail: RecipientBinding.changedMessage, progress: nil)
+                return
             }
             guard let conn = activeConn else {
                 self.ui {
@@ -1241,10 +1519,11 @@ final class ClientSession: @unchecked Sendable {
             }
             if disconnected || readFailed || offset != size {
                 if !disconnected {
+                    let endedID = transferID // a constant copy for the queued block (CR-039)
                     self.queue.async {
                         guard self.connection === conn, self.trustedPeer != nil else { return }
                         self.send(stream: .control,
-                                  payload: SessionCodec.encode(.fileEnd(transferID: transferID, cancelled: true)),
+                                  payload: SessionCodec.encode(.fileEnd(transferID: endedID, cancelled: true)),
                                   on: conn)
                     }
                 }
@@ -1425,7 +1704,8 @@ final class ClientSession: @unchecked Sendable {
         peerHello = host
         ui { $0.macName = host.deviceName }
         let notifySession = onMacSession
-        DispatchQueue.main.async { notifySession?(true) }
+        let macFingerprint = trustedPeer?.fingerprint ?? ""
+        DispatchQueue.main.async { notifySession?(macFingerprint) }
         // Tell the host what to start: audio directions, and whether
         // video is wanted right now.
         send(stream: .control, payload: SessionCodec.encode(.audioRoute(speaker: audioRoute.speaker,
@@ -1453,6 +1733,7 @@ final class ClientSession: @unchecked Sendable {
     }
 
     private func present(annexB: [UInt8], codec: VideoCodecKind, timestamp: UInt64, on current: NWConnection) {
+        if FrameSampling.traceEnabled { ClientLog.write("frame trace client received \(timestamp)") }
         let parsed = SampleBuffers.scanAnnexB(annexB, codec: codec)
         if parsed.isKeyframe {
             let sets = parsed.parameterSets

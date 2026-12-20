@@ -47,6 +47,60 @@ public enum LocalAuthPolicy {
         }
     }
 
+    /// App sheets (not the system's own authentication UI) that may hold a Mac password prompt.
+    public enum AutofillSheetKind: String, Sendable {
+        case systemSettings = "System Settings"
+        case passwords = "Passwords"
+        case safari = "Safari"
+    }
+
+    /// Whether an app sheet looks like a prompt for this Mac's password (CL-011, owner P-058).
+    /// Fails closed: the sheet must hold exactly one secure field and no other text field
+    /// (so a form that adds or changes a saved password never qualifies), must not sit
+    /// inside a web page, and its text must not name a website.
+    public static func allowsSheetAutofill(
+        kind: AutofillSheetKind,
+        isSheet: Bool,
+        secureFields: Int,
+        plainTextFields: [String],
+        crossedWebArea: Bool,
+        promptText: String?,
+        macUserNames: Set<String> = []
+    ) -> Bool {
+        guard secureFields == 1, !crossedWebArea else { return false }
+        // The only other field allowed is the user name of this Mac's account, as in the
+        // System Settings unlock sheet ("Users & Groups is trying to unlock…"). Any other
+        // text field means the sheet may ask for something else (CL-011).
+        if !plainTextFields.isEmpty {
+            let names = Set(macUserNames.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+            guard plainTextFields.count == 1,
+                  names.contains(plainTextFields[0].trimmingCharacters(in: .whitespaces).lowercased()) else { return false }
+        }
+        if let promptText, mentionsWebAddress(promptText) { return false }
+        switch kind {
+        case .systemSettings, .safari:
+            return isSheet
+        case .passwords:
+            return true // its unlock screen is a window or a sheet
+        }
+    }
+
+    /// True if the text contains something like a host name or URL ("example.com", "https://").
+    public static func mentionsWebAddress(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("://") || lower.contains("www.") { return true }
+        let pattern = #"(?<![\w@])[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,24}(?![\w])"#
+        return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// The prompt shown on the iPad names the app that asks, so the user sees
+    /// where the password will go (CL-011).
+    public static func labelledPrompt(_ text: String?, kind: AutofillSheetKind?) -> String? {
+        guard let kind else { return text }
+        guard let text, !text.isEmpty else { return "\(kind.rawValue) asks for your Mac password" }
+        return "\(kind.rawValue): \(text)"
+    }
+
     /// Sanitizes text scraped from `coreautha` `AXStaticText` elements for display on the iPad Touch ID / Face ID sheet.
     /// Strips control characters and collapses whitespace; falls back to a clear default if empty.
     public static func sanitizePromptReason(_ raw: String?, username: String, maxLength: Int = 110) -> String {

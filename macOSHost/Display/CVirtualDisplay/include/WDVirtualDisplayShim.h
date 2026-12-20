@@ -62,6 +62,17 @@ NSError *_Nullable WDVirtualDisplayCheckAvailability(void);
 /// Display serial number; one per iPad so macOS keeps each one's arrangement
 /// and mode apart (D-041). 1 = the original single-iPad identity.
 @property (nonatomic) uint32_t serialNumber;
+/// Optional minimum square-axis ceiling (in pixels) for the immutable descriptor
+/// `maxPixelsWide`/`maxPixelsHigh`. Setting this to the panel's full long side
+/// lets a virtual display created in a smaller multi-window grow to fullscreen
+/// via `applyConfig:` without destroying and recreating the display. 0 = derive
+/// from pixelsWide/pixelsHigh and modeSizes as before.
+@property (nonatomic) uint32_t maxPixelsHint;
+
+/// Optional CGVirtualDisplaySettings.refreshDeadline in seconds (0 = unset / macOS default).
+/// Apple Sidecar on macOS 27 sets 0.004 (4 ms). Applied only if the private setter exists
+/// with the expected ABI; otherwise ignored safely.
+@property (nonatomic) double refreshDeadline;
 @end
 
 /// Owns one virtual display. The display exists while this object is alive and
@@ -71,6 +82,8 @@ NSError *_Nullable WDVirtualDisplayCheckAvailability(void);
 @property (readonly) CGDirectDisplayID displayID;
 /// Whether the Display P3 primaries were actually applied at creation.
 @property (nonatomic, readonly) BOOL appliedWideColor;
+/// Whether a non-zero refreshDeadline was actually applied to CGVirtualDisplaySettings.
+@property (nonatomic, readonly) BOOL appliedRefreshDeadline;
 + (nullable instancetype)createWithConfig:(WDVirtualDisplayConfig *)config
                                     error:(NSError *_Nullable *_Nullable)error;
 - (instancetype)init NS_UNAVAILABLE;

@@ -1,11 +1,20 @@
 import AppKit
 import SwiftUI
 import WDHostCore
-import WDTransport
 
-/// Semantic colors for the native macOS Setup Assistant.
-/// Surfaces and primary typography come from AppKit system colors so the window
-/// adapts naturally to Light Mode, Dark Mode, Increase Contrast, and inactive states.
+/// Native macOS translucent backdrop for the left editorial column.
+private struct WindowMaterialBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .windowBackground
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// Semantic palette for the split-screen macOS 27 Setup Assistant (WCAG AA in Light & Dark).
 private enum SetupPalette {
     private static func adaptive(dark: NSColor, light: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -16,54 +25,75 @@ private enum SetupPalette {
         })
     }
 
-    static let windowBackground = Color(nsColor: .windowBackgroundColor)
-    static let cardBackground = Color(nsColor: .controlBackgroundColor)
-    static let separator = Color(nsColor: .separatorColor)
-
-    /// WCAG AA status colors (normal text >= 4.5:1 in both Light and Dark).
+    static let leftCanvas = adaptive(
+        dark: NSColor(red: 0.115, green: 0.12, blue: 0.135, alpha: 0.92),
+        light: NSColor(white: 1.0, alpha: 0.94)
+    )
+    static let cardSurface = adaptive(
+        dark: NSColor(red: 0.175, green: 0.18, blue: 0.20, alpha: 0.96),
+        light: NSColor(white: 1.0, alpha: 0.97)
+    )
+    static let subtleSurface = adaptive(
+        dark: NSColor(white: 1.0, alpha: 0.06),
+        light: NSColor(red: 0.955, green: 0.96, blue: 0.975, alpha: 1)
+    )
+    static let border = adaptive(
+        dark: NSColor(white: 1.0, alpha: 0.10),
+        light: NSColor(white: 0.0, alpha: 0.08)
+    )
+    static let strongBorder = adaptive(
+        dark: NSColor(white: 1.0, alpha: 0.16),
+        light: NSColor(white: 0.0, alpha: 0.12)
+    )
+    static let shadow = adaptive(
+        dark: NSColor(white: 0.0, alpha: 0.42),
+        light: NSColor(red: 0.05, green: 0.09, blue: 0.20, alpha: 0.12)
+    )
+    static let placeholderBar = adaptive(
+        dark: NSColor(white: 1.0, alpha: 0.12),
+        light: NSColor(white: 0.0, alpha: 0.08)
+    )
     static let ok = adaptive(
-        dark: NSColor(red: 0.30, green: 0.85, blue: 0.45, alpha: 1),
-        light: NSColor(red: 0.08, green: 0.50, blue: 0.19, alpha: 1)
+        dark: NSColor(red: 0.30, green: 0.86, blue: 0.48, alpha: 1),
+        light: NSColor(red: 0.08, green: 0.54, blue: 0.23, alpha: 1)
     )
     static let warn = adaptive(
-        dark: NSColor(red: 1.0, green: 0.70, blue: 0.25, alpha: 1),
+        dark: NSColor(red: 1.0, green: 0.74, blue: 0.30, alpha: 1),
         light: NSColor(red: 0.60, green: 0.33, blue: 0.0, alpha: 1)
     )
-    static let tagForeground = adaptive(
-        dark: NSColor(red: 0.45, green: 0.78, blue: 1.0, alpha: 1),
-        light: NSColor(red: 0.00, green: 0.30, blue: 0.57, alpha: 1)
+    static let warnFill = adaptive(
+        dark: NSColor(red: 1.0, green: 0.70, blue: 0.25, alpha: 0.15),
+        light: NSColor(red: 0.96, green: 0.68, blue: 0.16, alpha: 0.14)
     )
-    static let tagBackground = adaptive(
-        dark: NSColor(red: 0.22, green: 0.58, blue: 0.96, alpha: 0.20),
-        light: NSColor(red: 0.00, green: 0.43, blue: 0.82, alpha: 0.12)
+    static let dotInactive = adaptive(
+        dark: NSColor(white: 1.0, alpha: 0.20),
+        light: NSColor(white: 0.0, alpha: 0.16)
     )
 }
 
 struct SetupActions {
-    var setTransportMode: (TransportMode) -> Void = { _ in }
     var allowScreenRecording: () -> Void = {}
-    var allowAccessibility: () -> Void = {}
-    var allowMicrophone: () -> Void = {}
-    var installAudioDriver: () -> Void = {}
-    var installTouchID: () -> Void = {}
-    var installCameraExtension: () -> Void = {}
+    var relaunchHost: () -> Void = {}
+    var openSettings: () -> Void = {}
     var finish: () -> Void = {}
 }
 
 @MainActor
 final class SetupAssistantModel: ObservableObject {
-    @Published var step: SetupStep = .welcome
-    @Published var readiness: SetupReadiness
-    @Published var transportMode: TransportMode
+    @Published var readiness: FirstRunReadiness
+    @Published var openedScreenSettingsOnce = false
     var actions = SetupActions()
 
-    init(readiness: SetupReadiness, transportMode: TransportMode) {
+    var activeStep: FirstRunStep { readiness.activeStep }
+
+    init(readiness: FirstRunReadiness) {
         self.readiness = readiness
-        self.transportMode = transportMode
     }
 }
 
-/// Shows the assistant in its own native macOS window and keeps its status current.
+/// Shows the 2-step first-run Setup Assistant in its own native macOS window
+/// and polls live host readiness (`CGPreflightScreenCaptureAccess`, first frame sent,
+/// and 6-digit pairing code confirmation).
 @MainActor
 final class SetupAssistantWindow: NSObject, NSWindowDelegate {
     static let seenVersionKey = "setupAssistant.seenVersion"
@@ -75,13 +105,13 @@ final class SetupAssistantWindow: NSObject, NSWindowDelegate {
 
     var isOpen: Bool { window != nil }
 
-    func show(readiness: @escaping @MainActor () -> SetupReadiness, transportMode: TransportMode, actions: SetupActions) {
+    func show(readiness: @escaping @MainActor () -> FirstRunReadiness, actions: SetupActions) {
         if let window {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let model = SetupAssistantModel(readiness: readiness(), transportMode: transportMode)
+        let model = SetupAssistantModel(readiness: readiness())
         var actions = actions
         actions.finish = { [weak self] in self?.window?.performClose(nil) }
         model.actions = actions
@@ -102,12 +132,17 @@ final class SetupAssistantWindow: NSObject, NSWindowDelegate {
     }
 
     static func makeWindow(model: SetupAssistantModel) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: SetupAssistantView.size),
-                              styleMask: [.titled, .closable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: SetupAssistantView.size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
         window.title = "WiredDisplay Setup"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         let hosting = NSHostingView(rootView: SetupAssistantView(model: model))
@@ -117,7 +152,6 @@ final class SetupAssistantWindow: NSObject, NSWindowDelegate {
         return window
     }
 
-    /// Finished or closed: it does not open by itself again (the General tab reopens it).
     func windowWillClose(_ notification: Notification) {
         UserDefaults.standard.set(SetupAssistantLaunch.currentVersion, forKey: Self.seenVersionKey)
         timer?.invalidate()
@@ -127,918 +161,937 @@ final class SetupAssistantWindow: NSObject, NSWindowDelegate {
     }
 }
 
-// MARK: - Views
+// MARK: - Split-Screen Setup Assistant View
 
 struct SetupAssistantView: View {
-    static let size = CGSize(width: 760, height: 520)
+    static let size = CGSize(width: 860, height: 540)
     @ObservedObject var model: SetupAssistantModel
+    @State private var showTroubleshooting = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var r: FirstRunReadiness { model.readiness }
+
+    /// Exact app name macOS displays in System Settings › Privacy & Security › Screen Recording.
+    private var systemSettingsAppName: String {
+        if let display = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !display.isEmpty {
+            return display
+        }
+        if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
+            return name
+        }
+        return "WiredDisplayHost"
+    }
+
+    private var stepIndex: Int {
+        switch model.activeStep {
+        case .screenAccess: return 0
+        case .connectIPad:  return 1
+        case .done:         return 2
+        }
+    }
 
     var body: some View {
         ZStack {
-            if model.step == .welcome {
-                SetupWelcomePage(onContinue: { go(.connection) })
-                    .transition(.opacity)
-            } else {
-                SetupSplitPage(model: model, go: go)
-                    .transition(.opacity)
+            if !reduceTransparency {
+                WindowMaterialBackground()
+            }
+            SetupPalette.leftCanvas
+
+            HStack(spacing: 0) {
+                leftEditorialPane
+                    .frame(width: 396)
+                    .frame(maxHeight: .infinity)
+
+                rightStagePane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.top, 10)
+                    .padding(.trailing, 10)
+                    .padding(.bottom, 10)
             }
         }
-        .frame(minWidth: Self.size.width, maxWidth: .infinity, minHeight: Self.size.height, maxHeight: .infinity)
-        .background(SetupPalette.windowBackground)
-        .ignoresSafeArea()
+        .frame(width: Self.size.width, height: Self.size.height)
     }
 
-    private func go(_ step: SetupStep) {
-        if reduceMotion {
-            model.step = step
-        } else {
-            withAnimation(.easeInOut(duration: 0.18)) { model.step = step }
-        }
-    }
-}
+    // MARK: Left Column — Brand, Editorial Body Copy, Actions, Progress
 
-/// Native AppKit sidebar vibrancy behind the step list.
-private struct SidebarBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-/// Welcome screen: hero photo fading cleanly into the native window background,
-/// with standard macOS bottom action bar.
-private struct SetupWelcomePage: View {
-    let onContinue: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appeared = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottomLeading) {
-                if let image = Self.hero {
-                    GeometryReader { geo in
-                        Image(nsImage: image)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .clipped()
-                    }
-                    .accessibilityHidden(true)
-                }
-
-                LinearGradient(
-                    stops: [
-                        .init(color: SetupPalette.windowBackground.opacity(0.0), location: 0.18),
-                        .init(color: SetupPalette.windowBackground.opacity(0.65), location: 0.50),
-                        .init(color: SetupPalette.windowBackground.opacity(0.96), location: 0.72),
-                        .init(color: SetupPalette.windowBackground, location: 0.84)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 10) {
-                        AppIconTile(size: 36)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Welcome to WiredDisplay")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundStyle(.primary)
-                                .accessibilityAddTraits(.isHeader)
-                            Text("Turn your iPad into a wired USB-C or local Wi-Fi display for this Mac.")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "lock.shield")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 1)
-                            .accessibilityHidden(true)
-                        Text("Screen, audio, and input travel directly over USB-C or encrypted local Wi-Fi (AES-256-GCM). Nothing is sent to external servers; the only internet request is an optional daily GitHub update check.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                }
-                .padding(.horizontal, 36)
-                .padding(.bottom, 24)
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 8)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack {
-                Spacer()
-                GlassActionButton(title: "Continue", prominent: true, action: onContinue)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 14)
-            .background(SetupPalette.windowBackground)
-        }
-        .onAppear {
-            if reduceMotion { appeared = true }
-            else { withAnimation(.easeOut(duration: 0.25)) { appeared = true } }
-        }
-    }
-
-    static let hero: NSImage? = Bundle.main.url(forResource: "WelcomeHero", withExtension: "jpg").flatMap(NSImage.init(contentsOf:))
-}
-
-/// Native macOS two-column setup assistant:
-/// Left sidebar with interactive step list; right detail pane with system grouped rows
-/// and a standard macOS bottom navigation bar.
-private struct SetupSplitPage: View {
-    @ObservedObject var model: SetupAssistantModel
-    let go: (SetupStep) -> Void
-
-    private var step: SetupStep { model.step }
-    private var r: SetupReadiness { model.readiness }
-
-    private static let sidebarSteps: [SetupStep] = [
-        .connection, .permissions, .audioDriver, .touchID, .camera, .done
-    ]
-
-    var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 216)
-                .frame(maxHeight: .infinity)
-                .modifier(FloatingGlassSidebar())
-                .padding(.leading, 12)
-                .padding(.top, 38) // sits cleanly below macOS traffic lights with zero overlap
-                .padding(.bottom, 12)
-
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(title)
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.primary)
-                                .accessibilityAddTraits(.isHeader)
-                            Text(subtitle)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        content
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.top, 38)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-
-                actionBar
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(SetupPalette.windowBackground)
-    }
-
-    // MARK: Sidebar
-
-    private var sidebar: some View {
+    private var leftEditorialPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                AppIconTile(size: 26)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("WiredDisplay")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text("Setup Assistant")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 16)
-            .padding(.bottom, 16)
-
-            VStack(spacing: 2) {
-                ForEach(Self.sidebarSteps, id: \.self) { item in
-                    SidebarStepRow(
-                        title: Self.sidebarTitle(item),
-                        selected: item == step,
-                        completed: isStepCompleted(item)
-                    ) {
-                        go(item)
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-
-            Spacer()
-        }
-    }
-
-    private func isStepCompleted(_ item: SetupStep) -> Bool {
-        switch item {
-        case .welcome: return true
-        case .connection: return step.rawValue > SetupStep.connection.rawValue
-        case .permissions: return r.permissionsReady
-        case .audioDriver: return r.audioDriverReady
-        case .touchID: return r.touchIDReady
-        case .camera: return r.cameraReady
-        case .done: return r.everythingReady
-        }
-    }
-
-    private static func sidebarTitle(_ item: SetupStep) -> String {
-        switch item {
-        case .welcome: return "Welcome"
-        case .connection: return "Connection"
-        case .permissions: return "Permissions"
-        case .audioDriver: return "Audio Driver"
-        case .touchID: return "Touch ID & Face ID"
-        case .camera: return "iPad Camera"
-        case .done: return "Summary"
-        }
-    }
-
-    // MARK: Copy
-
-    private var title: String {
-        switch step {
-        case .connection: return "Choose Connection"
-        case .permissions: return "Allow Access"
-        case .audioDriver: return "Audio Driver"
-        case .touchID: return "Touch ID & Face ID"
-        case .camera: return "iPad Camera"
-        case .done: return r.everythingReady ? "You’re All Set" : "Setup Summary"
-        case .welcome: return ""
-        }
-    }
-
-    private var subtitle: String {
-        switch step {
-        case .connection:
-            return "You can change this later in Settings › General."
-        case .permissions:
-            return "macOS asks once for each permission. WiredDisplay uses them only while an iPad is connected."
-        case .audioDriver:
-            return "Adds “iPad Speaker” and “iPad Microphone” to macOS Sound settings."
-        case .touchID:
-            return "Approve sudo, the Lock Screen, and admin dialogs on this Mac using your iPad."
-        case .camera:
-            return "Use your iPad’s front camera in Zoom, Meet, or FaceTime via the native “WiredDisplay Camera” extension."
-        case .done:
-            return "Connect your iPad and open WiredDisplay on it. Anything skipped stays available in Settings."
-        case .welcome:
-            return ""
-        }
-    }
-
-    // MARK: Step Content
-
-    @ViewBuilder private var content: some View {
-        switch step {
-        case .connection: connectionContent
-        case .permissions: permissionsContent
-        case .audioDriver: audioContent
-        case .touchID: touchIDContent
-        case .camera: cameraContent
-        case .done: doneContent
-        case .welcome: EmptyView()
-        }
-    }
-
-    private var connectionContent: some View {
-        InsetGroup {
-            ForEach(Array(TransportMode.allCases.enumerated()), id: \.element) { index, mode in
-                if index > 0 { GroupDivider() }
-                ChoiceRow(
-                    symbol: Self.symbol(mode),
-                    title: Self.title(mode),
-                    tag: mode == .usbOnly ? "Recommended" : nil,
-                    detail: Self.detail(mode),
-                    selected: model.transportMode == mode
-                ) {
-                    model.transportMode = mode
-                    model.actions.setTransportMode(mode)
-                }
-            }
-        }
-    }
-
-    private static func symbol(_ mode: TransportMode) -> String {
-        switch mode {
-        case .usbOnly: return "cable.connector"
-        case .automatic: return "arrow.triangle.branch"
-        case .wifiOnly: return "wifi"
-        }
-    }
-
-    private static func title(_ mode: TransportMode) -> String {
-        switch mode {
-        case .usbOnly: return "USB-C"
-        case .automatic: return "Auto"
-        case .wifiOnly: return "Wi-Fi"
-        }
-    }
-
-    private static func detail(_ mode: TransportMode) -> String {
-        switch mode {
-        case .usbOnly: return "Sharpest picture and lowest delay. The cable also charges the iPad."
-        case .automatic: return "USB-C when plugged in, encrypted local Wi-Fi when unplugged."
-        case .wifiOnly: return "Wireless over encrypted local Wi-Fi. Higher delay depending on the network."
-        }
-    }
-
-    private var permissionsContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            InsetGroup {
-                PermissionRow(symbol: "rectangle.dashed.badge.record", name: "Screen Recording", tag: "Required",
-                              purpose: "Shows the Mac screen on the iPad.",
-                              granted: r.screenRecording, action: model.actions.allowScreenRecording)
-                GroupDivider()
-                PermissionRow(symbol: "accessibility", name: "Accessibility", tag: nil,
-                              purpose: "Lets iPad touch, Apple Pencil, and keyboard control the Mac.",
-                              granted: r.accessibility, action: model.actions.allowAccessibility)
-                GroupDivider()
-                PermissionRow(symbol: "mic", name: "Microphone", tag: nil,
-                              purpose: "Routes Mac sound to the iPad via “iPad Speaker”.",
-                              granted: r.microphone, action: model.actions.allowMicrophone)
-            }
-            Text("If System Settings opens, enable WiredDisplay there and return here. Status updates automatically.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if !r.screenRecording {
-                Label("Without Screen Recording, the iPad shows no picture.", systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(SetupPalette.warn)
-            }
-        }
-    }
-
-    private var audioContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            InsetGroup {
-                StatusRow(symbol: "hifispeaker.2", title: audioTitle, detail: audioDetail,
-                          state: r.audioDriverReady ? .ok : (r.audioDriver == .notInstalled ? .off : .attention))
-                if !r.audioDriverReady {
-                    GroupDivider()
-                    ActionRow(button: audioButton, enabled: true, action: model.actions.installAudioDriver,
-                              note: "Opens macOS Installer and asks for your Mac password once. Mac sound pauses briefly while Core Audio restarts.")
-                }
-                if !r.microphone {
-                    GroupDivider()
-                    PermissionRow(symbol: "mic.slash.fill", name: "Microphone", tag: "Required for audio",
-                                  purpose: "macOS needs Microphone access to read “iPad Speaker”. Without it, Mac audio arrives as silence.",
-                                  granted: false, action: model.actions.allowMicrophone)
-                }
-            }
-            if r.audioDriverReady && r.microphone {
-                Text("Step 3: On your iPad, tap Controls › Audio › turn on “Mac Sound on iPad”, then pick “iPad Speaker” in Sound settings (or click Switch to iPad Speaker in the Audio tab).")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Optional. Follow the 3-step checklist anytime in Settings › Audio.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var audioTitle: String {
-        switch r.audioDriver {
-        case .notInstalled: return "Not installed"
-        case .notLoaded: return "Installed, not active yet"
-        case .outdated: return "Update available"
-        case .installed: return "Installed"
-        }
-    }
-
-    private var audioDetail: String {
-        switch r.audioDriver {
-        case .notInstalled: return "Without it, sound stays on the Mac."
-        case .notLoaded: return "macOS has not loaded the driver yet. Installing again restarts Core Audio."
-        case .outdated: return "The installed driver does not match this version of WiredDisplay."
-        case .installed: return "“iPad Speaker” and “iPad Microphone” are available in Sound settings."
-        }
-    }
-
-    private var audioButton: String {
-        switch r.audioDriver {
-        case .notInstalled, .installed: return "Install Audio Driver…"
-        case .notLoaded: return "Install Again…"
-        case .outdated: return "Update Audio Driver…"
-        }
-    }
-
-    private var touchIDContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            InsetGroup {
-                StatusRow(symbol: "key",
-                          title: r.touchIDKeyEnrolled ? "iPad key enrolled" : "iPad key not enrolled yet",
-                          detail: r.touchIDKeyEnrolled
-                              ? "The iPad shared its Touch ID / Face ID public key with this Mac."
-                              : "Connect the iPad, then open Controls › More › Enroll Touch ID / Face ID Key.",
-                          state: r.touchIDKeyEnrolled ? .ok : .attention)
-                GroupDivider()
-                StatusRow(symbol: "touchid", title: touchIDTitle, detail: touchIDDetail,
-                          state: r.touchIDReady ? .ok : (r.touchID == .notInstalled ? .off : .attention))
-                if !r.touchIDReady {
-                    GroupDivider()
-                    ActionRow(button: touchIDButton, enabled: r.canInstallTouchID, action: model.actions.installTouchID,
-                              note: r.canInstallTouchID
-                                  ? "Opens Terminal and asks for your Mac password once."
-                                  : "Available after the iPad’s biometric key is enrolled.")
-                }
-            }
-            if !r.touchIDReady {
-                Text("Optional. You can set up Touch ID & Face ID anytime in Settings › Biometrics & Security.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var touchIDTitle: String {
-        switch r.touchID {
-        case .notInstalled: return "Not installed"
-        case .partial: return "Partly installed"
-        case .keyChanged: return "iPad key changed"
-        case .installed: return "Installed"
-        }
-    }
-
-    private var touchIDDetail: String {
-        switch r.touchID {
-        case .notInstalled: return "sudo, Lock Screen, and admin dialogs currently use your Mac password."
-        case .partial(let missing): return "Missing: \(missing.map(\.rawValue).joined(separator: ", ")). Install again to repair."
-        case .keyChanged: return "The iPad was re-enrolled. Install again to trust its new key."
-        case .installed: return "sudo, Lock Screen, and admin dialogs can prompt your iPad."
-        }
-    }
-
-    private var touchIDButton: String {
-        switch r.touchID {
-        case .notInstalled, .installed: return "Install Touch ID…"
-        case .partial: return "Repair Touch ID…"
-        case .keyChanged: return "Install Again…"
-        }
-    }
-
-    private var cameraContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            InsetGroup {
-                switch r.camera {
-                case .ready:
-                    StatusRow(symbol: "video", title: "WiredDisplay Camera is ready",
-                              detail: "Pick “WiredDisplay Camera” in Zoom, Google Meet, FaceTime, or any video app.", state: .ok)
-                case .notInstalled:
-                    StatusRow(symbol: "video.slash", title: "WiredDisplay Camera is not installed",
-                              detail: "Install the built-in macOS Camera Extension and approve it in System Settings.", state: .off)
-                    GroupDivider()
-                    ActionRow(button: "Install Camera Extension", enabled: true, action: model.actions.installCameraExtension,
-                              note: "No third-party apps required.")
-                }
-            }
-            if !r.cameraReady {
-                Text("Optional. You can configure iPad Camera anytime in Settings › Camera.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var doneContent: some View {
-        InsetGroup {
-            SummaryRow(title: "Connection", ready: true, detail: Self.title(model.transportMode),
-                       later: nil, onSelect: { go(.connection) })
-            GroupDivider()
-            SummaryRow(title: "Permissions", ready: r.permissionsReady, detail: "All allowed",
-                       later: "Overview", missing: "Not all allowed", onSelect: { go(.permissions) })
-            GroupDivider()
-            SummaryRow(title: "Audio Driver", ready: r.audioDriverReady, detail: "Installed",
-                       later: "Audio", onSelect: { go(.audioDriver) })
-            GroupDivider()
-            SummaryRow(title: "Touch ID & Face ID", ready: r.touchIDReady, detail: "Installed",
-                       later: "Touch ID & Security", onSelect: { go(.touchID) })
-            GroupDivider()
-            SummaryRow(title: "iPad Camera", ready: r.cameraReady, detail: "Ready",
-                       later: "Camera", onSelect: { go(.camera) })
-        }
-    }
-
-    // MARK: Bottom Action Bar (Liquid Glass functional layer)
-
-    private var actionBar: some View {
-        HStack(spacing: 10) {
-            if let previous = step.previous {
-                GlassActionButton(title: "Back", prominent: false) { go(previous) }
-                    .keyboardShortcut("[", modifiers: .command)
-            }
-
-            Spacer()
-
-            if step == .done {
-                GlassActionButton(title: "Done", prominent: true, action: model.actions.finish)
-                    .keyboardShortcut(.defaultAction)
-            } else if step.isSkippable && !r.isReady(step) {
-                GlassActionButton(title: "Skip for Now", prominent: false) { if let next = step.next { go(next) } }
-            } else {
-                GlassActionButton(title: "Continue", prominent: true) { if let next = step.next { go(next) } }
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(.horizontal, 28)
-        .padding(.top, 8)
-        .padding(.bottom, 18)
-    }
-}
-
-// MARK: - Liquid Glass Helpers
-
-/// Floating Liquid Glass sidebar on macOS 26+, falling back to system sidebar vibrancy
-/// when Reduce Transparency is active or on older macOS versions.
-private struct FloatingGlassSidebar: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        if #available(macOS 26.0, *), !reduceTransparency {
-            content
-                .glassEffect(.regular, in: shape)
-                .overlay(
-                    shape.strokeBorder(SetupPalette.separator.opacity(contrast == .increased ? 0.85 : 0.25),
-                                       lineWidth: contrast == .increased ? 1 : 0.5)
-                )
-        } else {
-            content
-                .background(SidebarBackground())
-                .clipShape(shape)
-                .overlay(
-                    shape.strokeBorder(SetupPalette.separator.opacity(contrast == .increased ? 0.9 : 0.4),
-                                       lineWidth: contrast == .increased ? 1 : 0.5)
-                )
-        }
-    }
-}
-
-/// Consistent macOS Liquid Glass capsule navigation button so Back, Skip for Now,
-/// Continue, and Done always share the exact same capsule geometry, height, and refraction.
-private struct GlassActionButton: View {
-    let title: String
-    let prominent: Bool
-    let action: () -> Void
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: prominent ? .semibold : .medium))
-                .foregroundStyle(prominent ? Color.white : Color.primary)
-                .padding(.horizontal, 18)
-                .frame(minWidth: 92, minHeight: 32)
-                .modifier(GlassCapsuleSurface(prominent: prominent,
-                                              reduceTransparency: reduceTransparency,
-                                              increasedContrast: contrast == .increased))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct GlassCapsuleSurface: ViewModifier {
-    let prominent: Bool
-    let reduceTransparency: Bool
-    let increasedContrast: Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !reduceTransparency {
-            content.glassEffect(
-                prominent ? .regular.tint(Color.accentColor).interactive() : .regular.interactive(),
-                in: Capsule()
-            )
-        } else {
-            content
-                .background(
-                    Capsule().fill(prominent ? Color.accentColor : SetupPalette.cardBackground)
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        prominent ? Color.clear : SetupPalette.separator.opacity(increasedContrast ? 0.9 : 0.55),
-                        lineWidth: increasedContrast ? 1 : 0.5
-                    )
-                )
-        }
-    }
-}
-
-// MARK: - Native macOS Building Blocks
-
-private struct AppIconTile: View {
-    let size: CGFloat
-    var body: some View {
-        Image(nsImage: NSApp.applicationIconImage ?? NSImage())
-            .resizable()
-            .interpolation(.high)
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
-}
-
-private struct SidebarStepRow: View {
-    let title: String
-    let selected: Bool
-    let completed: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
+            // Top brand lockup (clears macOS traffic lights cleanly)
             HStack(spacing: 8) {
-                Image(systemName: completed ? "checkmark.circle.fill" : (selected ? "circle.inset.filled" : "circle"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(completed ? SetupPalette.ok : (selected ? Color.accentColor : Color.secondary))
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? .primary : .secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+                }
+                Text("WiredDisplay")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.85))
+                Spacer()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected
-                          ? Color.primary.opacity(0.10)
-                          : (hovered ? Color.primary.opacity(0.05) : Color.clear))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-    }
-}
+            .padding(.top, 42)
+            .padding(.horizontal, 36)
 
-/// System Settings–style inset grouped container: flat semantic background, crisp 0.5 pt border, no drop shadow.
-private struct InsetGroup<Content: View>: View {
-    @ViewBuilder var content: Content
-    @Environment(\.colorSchemeContrast) private var contrast
+            if r.needsApplicationsBanner {
+                applicationsBanner
+                    .padding(.top, 16)
+                    .padding(.horizontal, 36)
+            }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) { content }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(SetupPalette.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(SetupPalette.separator.opacity(contrast == .increased ? 0.9 : 0.45),
-                                  lineWidth: contrast == .increased ? 1 : 0.5)
-            )
-    }
-}
+            // Top-anchored editorial headline
+            leftStepHeadline
+                .padding(.top, r.needsApplicationsBanner ? 20 : 32)
+                .padding(.horizontal, 36)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: model.activeStep)
 
-private struct GroupDivider: View {
-    var body: some View {
-        Divider().padding(.leading, 48)
-    }
-}
+            // Generous architectural whitespace separating headline from details & actions
+            Spacer(minLength: 24)
 
-private struct InlineTag: View {
-    let text: String
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(SetupPalette.tagForeground)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(SetupPalette.tagBackground, in: Capsule())
-    }
-}
+            // Bottom-anchored body copy & Liquid Glass Capsule buttons
+            leftStepBodyAndActions
+                .padding(.horizontal, 36)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: model.activeStep)
 
-private struct ChoiceRow: View {
-    let symbol: String
-    let title: String
-    let tag: String?
-    let detail: String
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .frame(width: 22)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        if let tag { InlineTag(text: tag) }
+            // Bottom 2-step progress indicator with animated checklist icon on completion
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    ForEach(0..<2, id: \.self) { index in
+                        let isComplete = model.activeStep == .done || index < stepIndex
+                        let isActive = model.activeStep != .done && index == stepIndex
+                        ZStack {
+                            if isComplete {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(SetupPalette.ok)
+                                    .symbolEffect(.bounce, value: isComplete)
+                                    .transition(reduceMotion ? .opacity : .scale(scale: 0.4).combined(with: .opacity))
+                            } else {
+                                Capsule()
+                                    .fill(isActive ? Color.accentColor : SetupPalette.dotInactive)
+                                    .frame(width: isActive ? 18 : 7, height: 7)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .frame(height: 14)
+                        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.72), value: isComplete)
                     }
-                    Text(detail)
-                        .font(.system(size: 11.5))
+                }
+                Spacer()
+                Text(stepFooterLabel)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 24)
+            .padding(.horizontal, 36)
+            .padding(.bottom, 26)
+        }
+    }
+
+    private var stepFooterLabel: String {
+        switch model.activeStep {
+        case .screenAccess: return "Screen Access"
+        case .connectIPad:  return "Connect iPad"
+        case .done:         return "All set"
+        }
+    }
+
+    private var applicationsBanner: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 13.5, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(SetupPalette.warn)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text("Move WiredDisplay to Applications, then open it from there.")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(SetupPalette.warnFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(SetupPalette.warn.opacity(0.24), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var leftStepHeadline: some View {
+        switch model.activeStep {
+        case .screenAccess:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Step 1 of 2")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Allow Screen Recording")
+                    .font(.system(size: 26, weight: .bold))
+                    .tracking(-0.5)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .connectIPad:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Step 2 of 2")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(r.pairingCode != nil
+                     ? (r.pairingDeviceName.map { "Pair with \($0)" } ?? "Confirm on your iPad")
+                     : "Connect your iPad")
+                    .font(.system(size: 26, weight: .bold))
+                    .tracking(-0.5)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .done:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SetupPalette.ok)
+                        .symbolEffect(.bounce, value: model.activeStep == .done)
+                    Text("Connected")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(SetupPalette.ok)
+                }
+                Text(FirstRunCopy.macDoneTitle)
+                    .font(.system(size: 25, weight: .bold))
+                    .tracking(-0.45)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var leftStepBodyAndActions: some View {
+        switch model.activeStep {
+        case .screenAccess:
+            VStack(alignment: .leading, spacing: 16) {
+                Text("macOS needs Screen Recording permission so WiredDisplay can extend your Mac desktop to your iPad.")
+                    .font(.system(size: 13.5))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 9) {
+                    detailPoint(number: "1", text: "Open Screen Recording in System Settings.")
+                    detailPoint(number: "2", text: "Turn on \(systemSettingsAppName) in the list.")
+                    detailPoint(number: "3", text: "Click Quit & Reopen if macOS asks.")
+                }
+
+                HStack(spacing: 10) {
+                    Button("Open Screen Recording…") {
+                        model.openedScreenSettingsOnce = true
+                        model.actions.allowScreenRecording()
+                    }
+                    .buttonStyle(SetupGlassButtonStyle(prominent: true))
+                    .keyboardShortcut(.defaultAction)
+
+                    if model.openedScreenSettingsOnce {
+                        Button("Reopen App", action: model.actions.relaunchHost)
+                            .buttonStyle(SetupGlassButtonStyle(prominent: false))
+                    }
+                }
+                .padding(.top, 4)
+            }
+
+        case .connectIPad:
+            if let code = r.pairingCode, !code.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Check that the 6-digit code shown on the right matches your iPad, then tap Pair on your iPad.")
+                        .font(.system(size: 13.5))
+                        .lineSpacing(3.5)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    Text("You only need to pair once over USB-C. Future connections start automatically.")
+                        .font(.system(size: 12))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(.secondary.opacity(0.85))
                 }
-                Spacer(minLength: 8)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.6))
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Use a data cable between your Mac and iPad, then open WiredDisplay on your iPad. Charging-only cables will not work.")
+                        .font(.system(size: 13.5))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(alignment: .leading, spacing: 9) {
+                        detailPoint(number: "1", text: "Plug a USB-C data cable into both devices.")
+                        detailPoint(number: "2", text: "Open WiredDisplay on your iPad and tap Pair.")
+                    }
+
+                    if showTroubleshooting {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Check that your cable supports data transfer.")
+                            Text("Unlock your iPad and keep WiredDisplay open on screen.")
+                            Text("Try reconnecting the cable or using another Mac port.")
+                        }
+                        .font(.system(size: 11.5))
+                        .lineSpacing(2)
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(SetupPalette.subtleSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(SetupPalette.border, lineWidth: 1)
+                        )
+                    }
+
+                    Button(showTroubleshooting ? "Hide Help" : "Not connecting?") {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                            showTroubleshooting.toggle()
+                        }
+                    }
+                    .buttonStyle(SetupGlassButtonStyle(prominent: false))
+                    .padding(.top, 2)
+                }
+            }
+
+        case .done:
+            VStack(alignment: .leading, spacing: 16) {
+                Text(FirstRunCopy.macDoneBody)
+                    .font(.system(size: 13.5))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("WiredDisplay stays in your top menu bar so you can adjust Display Space, Sound, Input, or Wi-Fi anytime.")
+                    .font(.system(size: 12))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(.secondary.opacity(0.88))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button("Done", action: model.actions.finish)
+                        .buttonStyle(SetupGlassButtonStyle(prominent: true))
+                        .keyboardShortcut(.defaultAction)
+
+                    Button("Open Settings") {
+                        model.actions.finish()
+                        model.actions.openSettings()
+                    }
+                    .buttonStyle(SetupGlassButtonStyle(prominent: false))
+                }
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    private func detailPoint(number: String, text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(number)
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 18, height: 18)
+                .background(SetupPalette.subtleSurface, in: Circle())
+                .overlay(Circle().strokeBorder(SetupPalette.border, lineWidth: 1))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.86))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: Right Column — Animated "What to Do" & Live Status Stage
+
+    private var rightStagePane: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return ZStack {
+            // Rich, calm studio backdrop (shifts from deep ocean blue to emerald when connected)
+            LinearGradient(
+                colors: model.activeStep == .done
+                    ? [
+                        Color(red: 0.05, green: 0.24, blue: 0.22),
+                        Color(red: 0.07, green: 0.36, blue: 0.28),
+                        Color(red: 0.05, green: 0.18, blue: 0.24)
+                    ]
+                    : [
+                        Color(red: 0.07, green: 0.14, blue: 0.32),
+                        Color(red: 0.09, green: 0.26, blue: 0.56),
+                        Color(red: 0.06, green: 0.12, blue: 0.24)
+                    ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            // Soft sculpted light bloom behind the focal demo card
+            RadialGradient(
+                colors: [
+                    (model.activeStep == .done
+                        ? Color(red: 0.26, green: 0.86, blue: 0.54)
+                        : Color(red: 0.30, green: 0.64, blue: 1.0)).opacity(0.32),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.5, y: 0.44),
+                startRadius: 10,
+                endRadius: 240
+            )
+
+            VStack(spacing: 0) {
+                // Live Status Pill anchored cleanly at top
+                HStack {
+                    liveStatusPill
+                    Spacer()
+                }
+                .padding(.top, 20)
+                .padding(.horizontal, 22)
+
+                Spacer(minLength: 12)
+
+                // Animated What-to-Do Visual Centerpiece
+                rightStageVisual
+                    .padding(.horizontal, 24)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: model.activeStep)
+
+                Spacer(minLength: 12)
+
+                // Quiet contextual caption at bottom of stage
+                Text(rightStageCaption)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.74))
+                    .padding(.bottom, 22)
+            }
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
+        .shadow(color: SetupPalette.shadow, radius: 18, y: 6)
+    }
+
+    private var liveStatusPill: some View {
+        HStack(spacing: 8) {
+            switch model.activeStep {
+            case .screenAccess:
+                Circle()
+                    .fill(Color(red: 1.0, green: 0.76, blue: 0.26))
+                    .frame(width: 7.5, height: 7.5)
+                Text("Waiting for permission")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            case .connectIPad:
+                if r.pairingCode != nil {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1.0))
+                    Text("Confirm code on iPad")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .colorScheme(.dark)
+                    Text("Waiting for your iPad…")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            case .done:
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.34, green: 0.90, blue: 0.52))
+                    .symbolEffect(.bounce, value: model.activeStep == .done)
+                Text("Connected") // any transport may finish setup (CR-055)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .environment(\.colorScheme, .dark)
+        .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.75))
+    }
+
+    private var rightStageCaption: String {
+        switch model.activeStep {
+        case .screenAccess:
+            return "System Settings  ›  Privacy & Security  ›  Screen Recording"
+        case .connectIPad:
+            return r.pairingCode != nil
+                ? "Encrypted local pairing over USB-C"
+                : "Direct USB-C connection"
+        case .done:
+            return "Your iPad is now receiving your Mac screen"
+        }
+    }
+
+    @ViewBuilder
+    private var rightStageVisual: some View {
+        switch model.activeStep {
+        case .screenAccess:
+            AnimatedScreenRecordingDemo(appName: systemSettingsAppName, reduceMotion: reduceMotion)
+        case .connectIPad:
+            if let code = r.pairingCode, !code.isEmpty {
+                PairingCodeStageCard(code: code, deviceName: r.pairingDeviceName)
+            } else {
+                AnimatedCableConnectDemo(connected: false, reduceMotion: reduceMotion)
+            }
+        case .done:
+            AnimatedCableConnectDemo(connected: true, reduceMotion: reduceMotion)
+        }
+    }
+}
+
+// MARK: - Animated Right-Stage Demos
+
+/// Demonstrates toggling WiredDisplay ON inside macOS System Settings › Screen Recording
+/// with a subtle, informative state cue.
+private struct AnimatedScreenRecordingDemo: View {
+    let appName: String
+    let reduceMotion: Bool
+    @State private var toggleOn = true
+
+    var body: some View {
+        VStack(spacing: 14) {
+            VStack(spacing: 0) {
+                // macOS window header bar
+                HStack(spacing: 6) {
+                    Circle().fill(Color.red.opacity(0.78)).frame(width: 7, height: 7)
+                    Circle().fill(Color.orange.opacity(0.78)).frame(width: 7, height: 7)
+                    Circle().fill(Color.green.opacity(0.78)).frame(width: 7, height: 7)
+                    Spacer()
+                    Text("Screen Recording")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.72))
+                    Spacer()
+                    Color.clear.frame(width: 28, height: 7)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(SetupPalette.subtleSurface)
+
+                Divider().opacity(0.5)
+
+                VStack(spacing: 8) {
+                    mutedRow(width: 104)
+
+                    // Focal WiredDisplay row with subtle animated live toggle
+                    HStack(spacing: 12) {
+                        if let icon = NSApp.applicationIconImage {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 28, height: 28)
+                        }
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(appName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            HStack(spacing: 4) {
+                                if toggleOn {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                Text(toggleOn ? "Allowed" : "Turn on this switch")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(toggleOn ? Color.accentColor : .secondary)
+                            }
+                        }
+                        Spacer()
+
+                        // Subtle animated macOS toggle switch with soft focus ring when OFF
+                        ZStack(alignment: toggleOn ? .trailing : .leading) {
+                            Capsule()
+                                .fill(toggleOn ? Color.accentColor : Color.secondary.opacity(0.30))
+                                .frame(width: 36, height: 21)
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 17, height: 17)
+                                .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                                .padding(.horizontal, 2)
+                        }
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.accentColor.opacity(toggleOn ? 0.0 : 0.55), lineWidth: 2)
+                                .padding(-3)
+                        )
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(SetupPalette.subtleSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(
+                                toggleOn ? Color.accentColor.opacity(0.42) : SetupPalette.border,
+                                lineWidth: 1.2
+                            )
+                    )
+
+                    mutedRow(width: 82)
+                }
+                .padding(14)
+            }
+            .frame(maxWidth: 344)
+            .background(SetupPalette.cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.22), lineWidth: 1))
+            .shadow(color: .black.opacity(0.26), radius: 22, y: 10)
+
+            // Informative cue synced with the subtle animation
+            Text(toggleOn
+                 ? "Switch \(appName) on, then click Quit & Reopen if macOS asks."
+                 : "Find \(appName) in Privacy & Security › Screen Recording.")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.84))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 330)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: toggleOn)
+        }
+        .accessibilityHidden(true)
+        .task {
+            guard !reduceMotion else { toggleOn = true; return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.8))
+                withAnimation(.easeInOut(duration: 0.55)) { toggleOn = false }
+                try? await Task.sleep(for: .seconds(1.6))
+                withAnimation(.easeInOut(duration: 0.55)) { toggleOn = true }
+            }
+        }
+    }
+
+    private func mutedRow(width: CGFloat) -> some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(SetupPalette.placeholderBar)
+                .frame(width: 24, height: 24)
+            Capsule()
+                .fill(SetupPalette.placeholderBar)
+                .frame(width: width, height: 8)
+            Spacer()
+            Capsule()
+                .fill(SetupPalette.placeholderBar)
+                .frame(width: 32, height: 18)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+    }
+}
+
+/// Demonstrates Mac extending its desktop to iPad over USB-C with a subtle, informative
+/// connection status cue (stops motion once connected).
+private struct AnimatedCableConnectDemo: View {
+    let connected: Bool
+    let reduceMotion: Bool
+    @State private var signalPhase: CGFloat = 0
+    @State private var breathing = false
+
+    var body: some View {
+        VStack(spacing: 20) {
+            HStack(alignment: .bottom, spacing: 0) {
+                // Mac Studio Display
+                VStack(spacing: 8) {
+                    VStack(spacing: 0) {
+                        ZStack(alignment: .top) {
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.14, green: 0.34, blue: 0.74),
+                                    Color(red: 0.20, green: 0.58, blue: 0.86)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            HStack(spacing: 3) {
+                                Circle().fill(.white.opacity(0.85)).frame(width: 3.5, height: 3.5)
+                                Spacer()
+                                Capsule().fill(.white.opacity(0.70)).frame(width: 14, height: 3)
+                            }
+                            .padding(.horizontal, 6)
+                            .frame(height: 10)
+                            .background(.black.opacity(0.24))
+
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(.white.opacity(0.90))
+                                .frame(width: 82, height: 46)
+                                .overlay(alignment: .topLeading) {
+                                    HStack(spacing: 2.5) {
+                                        Circle().fill(Color.red.opacity(0.85)).frame(width: 3.5, height: 3.5)
+                                        Circle().fill(Color.orange.opacity(0.85)).frame(width: 3.5, height: 3.5)
+                                        Circle().fill(Color.green.opacity(0.85)).frame(width: 3.5, height: 3.5)
+                                    }
+                                    .padding(5)
+                                }
+                                .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
+                                .padding(.top, 20)
+
+                            VStack {
+                                Spacer()
+                                Capsule()
+                                    .fill(.white.opacity(0.38))
+                                    .frame(width: 50, height: 5)
+                                    .padding(.bottom, 4)
+                            }
+                        }
+                        .frame(width: 148, height: 96)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .padding(4.5)
+                        .background(Color(red: 0.08, green: 0.09, blue: 0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+
+                        Rectangle()
+                            .fill(.white.opacity(0.35))
+                            .frame(width: 24, height: 10)
+                        Capsule()
+                            .fill(.white.opacity(0.40))
+                            .frame(width: 56, height: 3.5)
+                    }
+                    Text("Mac")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+
+                // Continuous edge-to-edge USB-C cable with subtle diffused sweep when waiting
+                ZStack {
+                    Rectangle()
+                        .fill(connected ? Color(red: 0.34, green: 0.90, blue: 0.52).opacity(0.75) : .white.opacity(0.30))
+                        .frame(width: 82, height: 2)
+
+                    if !connected && !reduceMotion {
+                        Capsule()
+                            .fill(.white.opacity(0.55))
+                            .frame(width: 20, height: 2.5)
+                            .blur(radius: 1.2)
+                            .offset(x: -30 + signalPhase * 60)
+                    }
+
+                    HStack(spacing: 4) {
+                        Image(systemName: connected ? "checkmark" : "cable.connector.horizontal")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(connected ? Color(red: 0.34, green: 0.90, blue: 0.52) : .white.opacity(0.92))
+                        Text("USB-C")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.95))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .environment(\.colorScheme, .dark)
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                }
+                .padding(.bottom, 58)
+
+                // iPad Landscape Display (smaller than Mac, upright app icon, calm breathing border while waiting)
+                VStack(spacing: 8) {
+                    ZStack {
+                        LinearGradient(
+                            colors: connected
+                                ? [
+                                    Color(red: 0.14, green: 0.62, blue: 0.46),
+                                    Color(red: 0.18, green: 0.72, blue: 0.56)
+                                ]
+                                : [
+                                    Color(red: 0.18, green: 0.54, blue: 0.86),
+                                    Color(red: 0.12, green: 0.34, blue: 0.74)
+                                ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(.white.opacity(0.90))
+                            .frame(width: 60, height: 36)
+                            .overlay {
+                                if let icon = NSApp.applicationIconImage {
+                                    Image(nsImage: icon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .frame(width: 20, height: 20)
+                                }
+                            }
+                            .shadow(color: .black.opacity(0.20), radius: 5, y: 2)
+                    }
+                    .frame(width: 108, height: 78)
+                    .clipShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                    .padding(4.5)
+                    .background(Color(red: 0.08, green: 0.09, blue: 0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(
+                                connected
+                                    ? Color(red: 0.34, green: 0.90, blue: 0.52).opacity(0.85)
+                                    : .white.opacity(breathing ? 0.55 : 0.24),
+                                lineWidth: 1.5
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+                    .padding(.bottom, 13.5)
+
+                    Text("iPad")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+
+            // Informative per-device live readiness strip with checklist icon on ready/connected
+            HStack(spacing: 16) {
+                deviceReadinessTag(
+                    label: "Mac",
+                    status: connected ? "Sending screen" : "Ready",
+                    completed: true,
+                    dotColor: Color(red: 0.34, green: 0.90, blue: 0.52)
+                )
+                Circle()
+                    .fill(.white.opacity(0.28))
+                    .frame(width: 3, height: 3)
+                deviceReadinessTag(
+                    label: "iPad",
+                    status: connected ? "Connected" : "Waiting for USB-C",
+                    completed: connected,
+                    dotColor: connected
+                        ? Color(red: 0.34, green: 0.90, blue: 0.52)
+                        : Color(red: 1.0, green: 0.76, blue: 0.26)
+                )
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(hovered ? Color.primary.opacity(0.03) : Color.clear)
-            .contentShape(Rectangle())
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .environment(\.colorScheme, .dark)
+            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-    }
-}
-
-private struct PermissionRow: View {
-    let symbol: String
-    let name: String
-    let tag: String?
-    let purpose: String
-    let granted: Bool
-    let action: () -> Void
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    if let tag { InlineTag(text: tag) }
-                }
-                Text(purpose)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        .accessibilityHidden(true)
+        .task {
+            guard !connected && !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 2.8).repeatForever(autoreverses: false)) {
+                signalPhase = 1
             }
-            Spacer(minLength: 8)
-            if granted {
-                Label("Allowed", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SetupPalette.ok)
-            } else {
-                Button("Allow…", action: action)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.regular)
-                    .accessibilityLabel("Allow \(name)")
+            withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) {
+                breathing = true
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
     }
-}
 
-private enum RowState { case ok, attention, off }
-
-private struct StatusRow: View {
-    let symbol: String
-    let title: String
-    let detail: String
-    let state: RowState
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            switch state {
-            case .ok:
+    private func deviceReadinessTag(label: String, status: String, completed: Bool, dotColor: Color) -> some View {
+        HStack(spacing: 6) {
+            if completed {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(SetupPalette.ok)
-                    .accessibilityLabel("Done")
-            case .attention:
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(SetupPalette.warn)
-                    .accessibilityLabel("Needs attention")
-            case .off:
-                EmptyView()
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(dotColor)
+                    .symbolEffect(.bounce, value: completed)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                    .transition(.opacity)
             }
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(status)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.76))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .accessibilityElement(children: .combine)
+        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.72), value: completed)
     }
 }
 
-private struct ActionRow: View {
-    let button: String
-    let enabled: Bool
-    let action: () -> Void
-    let note: String?
+/// Centered 6-digit pairing verification card inside the right stage.
+private struct PairingCodeStageCard: View {
+    let code: String
+    let deviceName: String?
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Button(button, action: action)
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .disabled(!enabled)
-            if let note {
-                Text(note)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        let groups = code.split(separator: " ").map(String.init)
+        VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .fill(.white.opacity(0.14))
+                    .frame(width: 52, height: 52)
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white)
+            }
+
+            HStack(spacing: 14) {
+                ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                    HStack(spacing: 8) {
+                        ForEach(Array(group.enumerated()), id: \.offset) { _, ch in
+                            Text(String(ch))
+                                .font(.system(size: 36, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .environment(\.colorScheme, .dark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.28), lineWidth: 1.2)
+                    )
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Pairing code \(code)")
+
+            if let deviceName, !deviceName.isEmpty {
+                Text("Pairing with \(deviceName)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
             }
         }
-        .padding(.leading, 48)
-        .padding(.trailing, 14)
-        .padding(.vertical, 11)
     }
 }
 
-private struct SummaryRow: View {
-    let title: String
-    let ready: Bool
-    let detail: String
-    let later: String?
-    var missing = "Skipped"
-    var onSelect: (() -> Void)? = nil
-    @State private var hovered = false
+/// Pure macOS 26/27 Liquid Glass capsule button style.
+private struct SetupGlassButtonStyle: ButtonStyle {
+    var prominent: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    var body: some View {
-        let row = HStack(spacing: 12) {
-            Image(systemName: ready ? "checkmark.circle.fill" : "circle.dashed")
-                .font(.system(size: 15))
-                .foregroundStyle(ready ? SetupPalette.ok : Color.secondary)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
-            Spacer(minLength: 8)
-            Text(ready ? detail : "\(missing) · \(later ?? "")")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-            if !ready, onSelect != nil {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule()
+        let label = configuration.label
+            .font(.system(size: 13.5, weight: prominent ? .semibold : .medium))
+            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .padding(.horizontal, prominent ? 22 : 16)
+            .frame(minHeight: 36)
+            .contentShape(shape)
+
+        Group {
+            if #available(macOS 26.0, *), !reduceTransparency {
+                if prominent {
+                    label
+                        .glassEffect(.regular.tint(Color.accentColor).interactive(), in: shape)
+                } else {
+                    label
+                        .glassEffect(.regular.interactive(), in: shape)
+                }
+            } else {
+                label
+                    .background(
+                        shape.fill(prominent ? Color.accentColor : SetupPalette.cardSurface)
+                            .shadow(color: SetupPalette.shadow, radius: 6, y: 2)
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            prominent ? Color.white.opacity(0.18)
+                                : SetupPalette.strongBorder.opacity(contrast == .increased ? 1.5 : 1.0),
+                            lineWidth: 1
+                        )
+                    )
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(hovered && !ready ? Color.primary.opacity(0.03) : Color.clear)
-        .contentShape(Rectangle())
-
-        if let onSelect, !ready {
-            Button(action: onSelect) { row }
-                .buttonStyle(.plain)
-                .onHover { hovered = $0 }
-                .accessibilityElement(children: .combine)
-                .accessibilityHint("Opens the \(title) step")
-        } else {
-            row.accessibilityElement(children: .combine)
-        }
+        .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+        .opacity(configuration.isPressed ? 0.92 : 1.0)
+        .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

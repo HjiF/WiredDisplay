@@ -59,6 +59,8 @@ final class ProtocolVectorTests: XCTestCase {
         try parser.append(wire)
         let frame = try XCTUnwrap(try parser.next(), "incomplete frame")
         XCTAssertNil(try parser.next())
+        // No trailing bytes: a partial second frame would also leave next() nil (CR-049).
+        XCTAssertEqual(wire.count, FrameHeader.encodedLength + frame.payload.count, "trailing bytes after the frame")
         return frame
     }
 
