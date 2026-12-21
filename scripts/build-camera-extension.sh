@@ -27,10 +27,13 @@ BUILD_NUM="${BUILD_NUM:-$(sed -n 's/.*<key>CFBundleVersion<\/key><string>\(.*\)<
 EXT="${STAGE}/${BUNDLE_ID}.systemextension"
 mkdir -p "${EXT}/Contents/MacOS"
 
+# The extension has top-level entry code, which swiftc allows in more than one file only in main.swift.
+cp "${REPO_ROOT}/MacVirtualDevices/CameraExtension/WiredDisplayCameraExtension.swift" "${STAGE}/main.swift"
 swiftc -O -target arm64-apple-macos14.0 \
     -framework CoreMediaIO -framework CoreMedia -framework CoreVideo \
     -framework CoreGraphics -framework Foundation \
-    "${REPO_ROOT}/MacVirtualDevices/CameraExtension/WiredDisplayCameraExtension.swift" \
+    "${STAGE}/main.swift" \
+    "${REPO_ROOT}/Shared/HostCore/CameraSinkPolicy.swift" \
     -o "${EXT}/Contents/MacOS/${BUNDLE_ID}"
 strip -S "${EXT}/Contents/MacOS/${BUNDLE_ID}"
 

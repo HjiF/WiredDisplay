@@ -81,15 +81,21 @@ public enum EncoderRateLimits {
     public static let motionPipelineThresholdNanos: UInt64 = 25_000_000
 
     /// Maximum concurrent in-flight encodes inside VideoToolbox.
-    /// 4:2:0 lanes sustain 60/120 Hz at ~10 ms/frame and pipeline up to 3 frames;
-    /// full 4:4:4 10-bit flushes per-frame at depth 1 so frames never pile up
-    /// inside VideoToolbox's lookahead buffer (K-018 / BN-01).
-    public static func maxInFlightEncode(isFull444: Bool) -> Int {
-        isFull444 ? 1 : 3
+    /// - 4:2:0 lanes sustain 60/120 Hz at ~10 ms/frame and pipeline up to 3 frames.
+    /// - Full 4:4:4 10-bit at <= 60 Hz flushes per-frame at depth 1 for minimal latency
+    ///   without VideoToolbox lookahead buildup (K-018 / BN-01).
+    /// - Full 4:4:4 10-bit at > 60 Hz (120 Hz ProMotion, K-092) pipelines up to 2 frames
+    ///   during continuous motion (+44% throughput, +3.5 ms p50 vs depth 1, avoiding
+    ///   depth 3's +10 ms queue buildup).
+    public static func maxInFlightEncode(isFull444: Bool, fps: Int = 60) -> Int {
+        if !isFull444 { return 3 }
+        return fps > 60 ? 2 : 1
     }
 
-    public static func shouldPipelineHEVC(sinceLastSubmitNanos delta: UInt64?, isFull444: Bool = false) -> Bool {
-        if isFull444 { return false }
+    public static func shouldPipelineHEVC(sinceLastSubmitNanos delta: UInt64?,
+                                          isFull444: Bool = false,
+                                          fps: Int = 60) -> Bool {
+        if isFull444 && fps <= 60 { return false }
         guard let delta else { return false }
         return delta < motionPipelineThresholdNanos
     }
@@ -99,6 +105,15 @@ public enum EncoderRateLimits {
     /// while promptly draining the final frame of a burst when motion stops.
     public static func hevcIdleFlushDelay(fps: Int) -> Double {
         fps > 60 ? 0.012 : 0.022
+    }
+
+    /// K-040 / P1-339 / P1-344 / K-092: whether the dedicated `.c444` hardware lane should run with
+    /// `RealTime = false`, `ExpectedFrameRate = fps`, and `SpatialAdaptiveQPLevel = Disable`.
+    /// Covers all dedicated USB-C 10-bit 4:4:4 lanes at >= 60 Hz (60 Hz and 120 Hz ProMotion,
+    /// Landscape/Portrait, More/Most Space, Larger, and all iPad resolutions) at USB bitrates >= 80 Mbps.
+    public static func useUnpaced444USBLane(tenBit: Bool, wifi: Bool, fps: Int,
+                                            width: Int, height: Int, bitrateMbps: Int) -> Bool {
+        tenBit && !wifi && fps >= 60 && width > 0 && height > 0 && bitrateMbps >= 80
     }
 
     /// Compact link-speed suffix for logs (e.g. "480M", "5G", "10G", "40G"), or nil if unknown.

@@ -28,6 +28,7 @@ public final class FramedSocket: FramedTransport, @unchecked Sendable {
     private let channel: SecureChannel?
     private let onVerified: @Sendable (SecureChannel.Peer, FramedSocket) -> Void
     public static let writeDeadline: TimeInterval = 5
+    public let sessionID: UInt64
 
     /// Takes ownership of `descriptor` (must be connected; set non-blocking
     /// and SO_NOSIGPIPE by the caller).
@@ -39,6 +40,7 @@ public final class FramedSocket: FramedTransport, @unchecked Sendable {
                 onFrame: @escaping @Sendable (Frame, FramedSocket) -> Void,
                 onClose: @escaping @Sendable (String) -> Void) {
         fd = descriptor
+        self.sessionID = sessionID
         scheduler = PendingSendScheduler(maxVideoFrames: maxVideoFrames)
         framer = SessionFramer(sessionID: sessionID, channel: channel,
                                clock: { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) })
@@ -191,7 +193,11 @@ public final class FramedSocket: FramedTransport, @unchecked Sendable {
             guard let wire = try? framer.frame(pending.stream, payload: pending.payload,
                                                keyframe: pending.isKeyframe,
                                                timestampNanos: pending.timestampNanos) else { continue }
+            let writeStart = DevMetrics.shared == nil ? 0 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if let failure = writeAll(wire) { return close(failure) }
+            if let metrics = DevMetrics.shared {
+                TransportMetrics.wrote(pending, bytes: wire.count, start: writeStart, metrics: metrics)
+            }
         }
     }
 
@@ -210,6 +216,7 @@ public final class FramedSocket: FramedTransport, @unchecked Sendable {
             if code != EAGAIN && code != EWOULDBLOCK {
                 return "write failed: errno \(code)"
             }
+            DevMetrics.shared?.count("tx.would_block")
             let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if now >= deadlineNanos { return "write timed out (peer not reading)" }
             let remainingMs = Int32(min((deadlineNanos - now) / 1_000_000, 250))

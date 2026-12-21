@@ -24,6 +24,10 @@
 //
 // The IO path (DoIOOperation) never locks or allocates. Property access is
 // read-only except for client bookkeeping.
+//
+// Only the WiredDisplay host may start IO on the two hidden devices (CL-020,
+// WDAudioClientPolicy.h). The allowed bundle IDs come from this bundle's
+// Info.plist key WDHostBundleIdentifiers, written by build-audio-driver.sh.
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -32,6 +36,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+
+#include "WDAudioClientPolicy.h"
 
 #pragma mark Constants
 
@@ -444,8 +450,41 @@ static HRESULT QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outInterfac
 static ULONG AddRef(void *inDriver);
 static ULONG Release(void *inDriver);
 
+#pragma mark Client policy (CL-020)
+
+static pthread_mutex_t gClientLock = PTHREAD_MUTEX_INITIALIZER;
+static WDClientTable gClients;
+static WDHostBundleIDs gHostBundleIDs;
+
+static void LoadHostBundleIDs(void) {
+    wd_host_ids_reset(&gHostBundleIDs);
+    CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR("dev.wireddisplay.audio"));
+    if (!bundle) return;
+    CFTypeRef value = CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("WDHostBundleIdentifiers"));
+    if (!value || CFGetTypeID(value) != CFArrayGetTypeID()) return;
+    CFArrayRef list = (CFArrayRef)value;
+    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(list, i);
+        char buffer[WD_BUNDLE_ID_BYTES];
+        if (item && CFGetTypeID(item) == CFStringGetTypeID() &&
+            CFStringGetCString((CFStringRef)item, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
+            wd_host_ids_add(&gHostBundleIDs, buffer);
+        }
+    }
+}
+
+static Boolean ClientIsHost(const AudioServerPlugInClientInfo *info) {
+    if (!info || !info->mBundleID) return false;
+    char buffer[WD_BUNDLE_ID_BYTES];
+    if (!CFStringGetCString(info->mBundleID, buffer, sizeof(buffer), kCFStringEncodingUTF8)) return false;
+    return wd_host_ids_contains(&gHostBundleIDs, buffer);
+}
+
 static OSStatus Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost) {
     gHost = inHost;
+    pthread_mutex_lock(&gClientLock);
+    LoadHostBundleIDs();
+    pthread_mutex_unlock(&gClientLock);
     mach_timebase_info_data_t timebase;
     mach_timebase_info(&timebase);
     Float64 ticksPerSecond = 1e9 * (Float64)timebase.denom / (Float64)timebase.numer;
@@ -463,11 +502,25 @@ static OSStatus DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID inDevi
 }
 
 static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID inDevice, const AudioServerPlugInClientInfo *c) {
-    return DeviceForObject(inDevice) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
+    LoopbackDevice *device = DeviceForObject(inDevice);
+    if (!device) return kAudioHardwareBadObjectError;
+    if (!device->hidden || !c) return kAudioHardwareNoError;
+    pthread_mutex_lock(&gClientLock);
+    // A full table leaves the client unrecorded, which StartIO treats as not the host.
+    (void)wd_clients_add(&gClients, inDevice, c->mClientID, ClientIsHost(c));
+    pthread_mutex_unlock(&gClientLock);
+    return kAudioHardwareNoError;
 }
 
 static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID inDevice, const AudioServerPlugInClientInfo *c) {
-    return DeviceForObject(inDevice) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
+    LoopbackDevice *device = DeviceForObject(inDevice);
+    if (!device) return kAudioHardwareBadObjectError;
+    if (device->hidden && c) {
+        pthread_mutex_lock(&gClientLock);
+        wd_clients_remove(&gClients, inDevice, c->mClientID);
+        pthread_mutex_unlock(&gClientLock);
+    }
+    return kAudioHardwareNoError;
 }
 
 static OSStatus PerformConfigChange(AudioServerPlugInDriverRef d, AudioObjectID inDevice, UInt64 action, void *info) {
@@ -560,6 +613,13 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID inOb
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID inDevice, UInt32 inClientID) {
     LoopbackDevice *device = DeviceForObject(inDevice);
     if (!device) return kAudioHardwareBadObjectError;
+    if (device->hidden) {
+        pthread_mutex_lock(&gClientLock);
+        Boolean allowed = wd_clients_is_trusted(&gClients, inDevice, inClientID);
+        pthread_mutex_unlock(&gClientLock);
+        // Not the host: no recording of the speaker tap, no fake microphone feed (CL-020).
+        if (!allowed) return kAudioHardwareIllegalOperationError;
+    }
     LoopbackChannel *c = device->channel;
     pthread_mutex_lock(&c->lock);
     UInt32 clients = atomic_load(&c->ioClients);
@@ -578,6 +638,13 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID inDevice, UI
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID inDevice, UInt32 inClientID) {
     LoopbackDevice *device = DeviceForObject(inDevice);
     if (!device) return kAudioHardwareBadObjectError;
+    if (device->hidden) {
+        pthread_mutex_lock(&gClientLock);
+        Boolean allowed = wd_clients_is_trusted(&gClients, inDevice, inClientID);
+        pthread_mutex_unlock(&gClientLock);
+        // A refused client never started IO, so it must not lower the host's count.
+        if (!allowed) return kAudioHardwareIllegalOperationError;
+    }
     LoopbackChannel *c = device->channel;
     pthread_mutex_lock(&c->lock);
     UInt32 clients = atomic_load(&c->ioClients);

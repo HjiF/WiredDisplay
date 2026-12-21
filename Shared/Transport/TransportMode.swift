@@ -40,6 +40,8 @@ public protocol FramedTransport: AnyObject, Sendable {
     var queuedVideoFrames: Int { get }
     var queuedControlFrames: Int { get }
     var transportKind: ActiveTransportKind { get }
+    /// Our random session ID, in every frame header we send (dev metrics join on it).
+    var sessionID: UInt64 { get }
 
     func start()
     @discardableResult func send(_ stream: StreamType, payload: [UInt8]) -> Bool

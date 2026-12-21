@@ -119,7 +119,8 @@ enum BiometricAuthKey {
         let context = LAContext()
         // Strictly require hardware Touch ID / Face ID; never fall back to the iPad passcode.
         context.localizedFallbackTitle = ""
-        let promptReason = reason.isEmpty ? "Approve \(service) for \(username) on Mac" : reason
+        // What the signature approves comes first; the Mac's text is only a labelled detail (CL-008).
+        let promptReason = BiometricPrompt.text(service: service, username: username, macDetail: reason)
 
         do {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: promptReason)

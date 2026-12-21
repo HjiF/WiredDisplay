@@ -388,6 +388,8 @@ final class HostAudioBridge: @unchecked Sendable {
         fifo.startSender { packet in
             if muted.withLock({ $0 }) != nil { return } // a stereo test owns the output
             deliver(packet)
+            // Count only: reading fifo.overflows would take the IO thread's lock per packet.
+            DevMetrics.shared?.count("audio.speaker_packets")
         }
         let started = AudioDeviceStart(device, procID)
         guard started == noErr else {
@@ -698,6 +700,16 @@ final class HostAudioBridge: @unchecked Sendable {
             c.received += 1
             c.receivedFrames += packet.frameCount
             return (c.received, c.receivedFrames)
+        }
+        if let metrics = DevMetrics.shared {
+            metrics.count("audio.mic_packets")
+            if count % 50 == 0 {
+                let stats = microphoneBuffer.stats
+                metrics.gauge("audio.mic_underruns_total", Double(stats.underruns))
+                metrics.gauge("audio.mic_dropped_total", Double(stats.droppedFrames))
+                metrics.gauge("audio.mic_buffered_frames", Double(stats.bufferedFrames))
+                metrics.gauge("audio.mic_drift_corrections_total", Double(stats.driftCorrections))
+            }
         }
         if count == 1 || count % 2000 == 0 {
             let peak = packet.samples.map { abs(Int($0)) }.max() ?? 0

@@ -52,6 +52,12 @@ public final class TrustStore: @unchecked Sendable {
     private static let peersAccount = "trusted-peers"
     private static let confirmPairingAccount = "confirm-first-pairing"
 
+    /// Set for the rest of this run once the user forgot a device, even if the
+    /// marker could not be saved (CL-002, fail closed). Shared by every store,
+    /// because each controller holds its own `TrustStore`.
+    private static let confirmationLock = NSLock()
+    nonisolated(unsafe) private static var confirmationRequiredThisRun = false
+
     public init(storage: Storage) { self.storage = storage }
 
     /// Keychain storage under `service` (e.g. "dev.wireddisplay.host").
@@ -74,6 +80,12 @@ public final class TrustStore: @unchecked Sendable {
 
     public var peers: [TrustedPeer] {
         lock.withLock { (try? loadPeersStrict()) ?? [] }
+    }
+
+    /// The paired devices, or an error if storage could not be read. Use this for
+    /// trust decisions: an unreadable list is not an empty list.
+    public func peersStrict() throws -> [TrustedPeer] {
+        try lock.withLock { try loadPeersStrict() }
     }
 
     public func isTrusted(_ identityKey: [UInt8]) -> Bool {
@@ -157,9 +169,32 @@ public final class TrustStore: @unchecked Sendable {
         }
     }
 
-    /// The biometric key pinned for a peer, if any (CL-010).
-    public func pinnedBiometricKey(fingerprint: String) -> [UInt8]? {
-        lock.withLock { (try? loadPeersStrict())?.first(where: { $0.fingerprint == fingerprint })?.biometricKey }
+    public enum PinError: Error { case peerNotTrusted }
+
+    /// The biometric key pinned for a peer, or nil if none was pinned (CL-010).
+    /// Throws if storage could not be read or the peer is no longer trusted, so a
+    /// read error is never taken for "no key pinned yet".
+    public func pinnedBiometricKey(fingerprint: String) throws -> [UInt8]? {
+        try lock.withLock {
+            guard let peer = try loadPeersStrict().first(where: { $0.fingerprint == fingerprint }) else {
+                throw PinError.peerNotTrusted
+            }
+            return peer.biometricKey
+        }
+    }
+
+    /// Pins a peer's first biometric key. Reads storage again under the lock and
+    /// refuses if a key is already pinned or storage could not be read (CL-010).
+    @discardableResult
+    public func pinFirstBiometricKey(_ key: [UInt8], fingerprint: String) -> Bool {
+        lock.withLock {
+            guard var peers = try? loadPeersStrict(),
+                  let index = peers.firstIndex(where: { $0.fingerprint == fingerprint }),
+                  peers[index].biometricKey == nil else { return false }
+            peers[index].biometricKey = key
+            guard let encoded = try? JSONEncoder().encode(peers) else { return false }
+            return (try? storage.write(Self.peersAccount, encoded)) != nil
+        }
     }
 
     /// Pins (or, after the user approved a change, replaces) a peer's biometric key.
@@ -177,12 +212,25 @@ public final class TrustStore: @unchecked Sendable {
 
     /// Set once the user forgets a paired device: from then on even the first
     /// iPad after an empty list asks the user to confirm its code (CL-002).
+    /// Fails closed: true if the marker is set, was set during this run, or
+    /// cannot be read.
     public var pairingNeedsConfirmation: Bool {
-        lock.withLock { storage.read(Self.confirmPairingAccount) != nil }
+        if Self.confirmationLock.withLock({ Self.confirmationRequiredThisRun }) { return true }
+        return lock.withLock {
+            do { return try storage.readStrict(Self.confirmPairingAccount) != nil } catch { return true }
+        }
     }
 
-    public func requirePairingConfirmation() {
-        lock.withLock { try? storage.write(Self.confirmPairingAccount, Data([1])) }
+    /// Call before removing a device. Confirmation is required for the rest of
+    /// this run even if saving fails; the error tells the caller not to go on.
+    public func requirePairingConfirmation() throws {
+        Self.confirmationLock.withLock { Self.confirmationRequiredThisRun = true }
+        try lock.withLock { try storage.write(Self.confirmPairingAccount, Data([1])) }
+    }
+
+    /// Only for tests: forget the in-memory marker.
+    public static func resetConfirmationForTesting() {
+        confirmationLock.withLock { confirmationRequiredThisRun = false }
     }
 
     /// Whether an unknown iPad may be paired without asking (D-023, CL-002):

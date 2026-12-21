@@ -669,12 +669,14 @@ final class HostFleet: @unchecked Sendable {
     /// Forgets one paired device (or all with nil) and ends its live session (CL-002).
     func forgetPeers(_ fingerprints: Set<String>?) throws {
         let trust = controllers.first?.trust ?? TrustStore(keychainService: "dev.wireddisplay.host")
+        // Save the marker first: if that fails, nothing is removed and the error is
+        // shown, and this run still asks before pairing (CL-002).
+        try trust.requirePairingConfirmation()
         if let fingerprints {
             for fingerprint in fingerprints { try trust.remove(fingerprint: fingerprint) }
         } else {
             trust.forgetAllPeers()
         }
-        trust.requirePairingConfirmation()
         controllers.forEach { $0.endSession(ifPeerIn: fingerprints) }
         changed()
     }
@@ -736,6 +738,18 @@ final class HostFleet: @unchecked Sendable {
     func setDisplayPosition(_ position: DisplayPosition) {
         focus?.setDisplayPosition(position)
         changed()
+    }
+
+    func setDisplayPlacement(_ placement: DisplayPlacement) {
+        focus?.setDisplayPlacement(placement) { [weak self] in
+            DispatchQueue.main.async { self?.changed() }
+        }
+    }
+
+    func setMirrorMainDisplay(_ enabled: Bool, optimizeFor: VirtualDisplayController.MirrorOptimize = .mac) {
+        focus?.setMirrorMainDisplay(enabled, optimizeFor: optimizeFor) { [weak self] in
+            DispatchQueue.main.async { self?.changed() }
+        }
     }
 
     /// Sends to the controller chosen when the picker opened (CR-057).

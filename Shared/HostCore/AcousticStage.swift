@@ -115,12 +115,46 @@ public enum MacSpeakerProfile: String, Sendable, Equatable {
 
     /// Native SF Symbol matching the current Mac hardware family.
     public static func currentMacSFSymbol(modelIdentifier: String = currentMacModelIdentifier()) -> String {
+        MacHardwareFamily.detect(modelIdentifier: modelIdentifier).sfSymbol
+    }
+}
+
+/// Hardware form-factor family detected from the Mac's CoreTypes UTType / `hw.model`,
+/// used to render matching device artwork and labels in Acoustic Placement.
+public enum MacHardwareFamily: String, CaseIterable, Sendable, Equatable {
+    case iMac
+    case macBook
+    case macMini
+    case macStudio
+    case macPro
+
+    public static func detect(modelIdentifier: String = MacSpeakerProfile.currentMacModelIdentifier()) -> MacHardwareFamily {
         let id = modelIdentifier.lowercased()
-        if id.contains("macbook") { return "laptopcomputer" }
-        if id.contains("macmini") { return "macmini.fill" }
-        if id.contains("macstudio") { return "macstudio.fill" }
-        if id.contains("macpro") { return "macpro.gen3.fill" }
-        return "desktopcomputer"
+        if id.contains("macbook") { return .macBook }
+        if id.contains("macmini") { return .macMini }
+        if id.contains("macstudio") { return .macStudio }
+        if id.contains("macpro") { return .macPro }
+        return .iMac
+    }
+
+    public var displayName: String {
+        switch self {
+        case .iMac:      return "iMac"
+        case .macBook:   return "MacBook"
+        case .macMini:   return "Mac mini"
+        case .macStudio: return "Mac Studio"
+        case .macPro:    return "Mac Pro"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .iMac:      return "desktopcomputer"
+        case .macBook:   return "laptopcomputer"
+        case .macMini:   return "macmini.fill"
+        case .macStudio: return "macstudio.fill"
+        case .macPro:    return "macpro.gen3.fill"
+        }
     }
 }
 
@@ -362,6 +396,9 @@ public struct AcousticStageDSP: Sendable {
     private var limiter: StereoEnvelopeLimiter
     private let aboveMacLevel: Float
     private var lastPlacement: SpeakerPlacement = .standard
+    /// The placement a running crossfade comes from.
+    private var fadeFrom: SpeakerPlacement = .standard
+    private var hasPlayed = false
     /// 10 ms (480 frames @ 48 kHz) linear crossfade counter for clickless placement switches.
     private var crossfadeRemaining = 0
     private static let crossfadeFrames = 480
@@ -437,123 +474,148 @@ public struct AcousticStageDSP: Sendable {
 
     /// Processes planar Float32 stereo samples in-place on the Mac mirror render thread.
     /// Zero heap allocations, zero locks.
+    ///
+    /// A placement change crossfades over 10 ms from the old placement's output to
+    /// the new one's, both computed from the same running filters, so the waveform
+    /// never steps (review N-2: going back to Standard used to start at 0.5x dry).
     public mutating func processMacMirror(left: UnsafeMutablePointer<Float>?,
                                           right: UnsafeMutablePointer<Float>?,
                                           frames: Int,
                                           placement: SpeakerPlacement) {
         if placement != lastPlacement {
-            highPassLeft.reset()
-            highPassRight.reset()
-            warmBodyLeft.reset()
-            warmBodyRight.reset()
-            boxyCutLeft.reset()
-            boxyCutRight.reset()
-            highShelfLeft.reset()
-            highShelfRight.reset()
-            crossfeedLowPassL.reset()
-            crossfeedLowPassR.reset()
-            limiter.reset()
+            if lastPlacement == .standard && crossfadeRemaining == 0 {
+                // Leaving a steady Standard: the filters were idle, so start them clean.
+                // The new output fades in from zero weight, so their warm-up is not heard.
+                resetFilters()
+            }
+            // A change during a fade continues from the placement playing now. Before
+            // the first sound there is nothing to fade from.
+            fadeFrom = lastPlacement
             lastPlacement = placement
-            crossfadeRemaining = Self.crossfadeFrames
+            crossfadeRemaining = hasPlayed ? Self.crossfadeFrames : 0
         }
         guard frames > 0, let left else { return }
-        if placement == .standard {
-            if crossfadeRemaining > 0 {
-                // Smooth 10 ms ramp back to dry standard stereo to avoid switch ticks.
-                for i in 0..<frames {
-                    guard crossfadeRemaining > 0 else { break }
-                    let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
-                    let gain = 0.5 + 0.5 * alpha
-                    left[i] *= gain
-                    right?[i] *= gain
-                    crossfadeRemaining -= 1
-                }
-            }
+        hasPlayed = true
+        // Steady Standard: the Mac plays the source untouched.
+        if placement == .standard && crossfadeRemaining == 0 { return }
+        guard let right else {
+            processMono(left, frames: frames, placement: placement)
             return
         }
+        for i in 0..<frames {
+            let rawL = left[i], rawR = right[i]
+            let shaped = shape(rawL, rawR)
+            let new = Self.select(placement, raw: (rawL, rawR), shaped: shaped)
+            guard crossfadeRemaining > 0 else {
+                let (l, r) = limiter.process(left: new.0, right: new.1)
+                left[i] = l
+                right[i] = r
+                continue
+            }
+            let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
+            crossfadeRemaining -= 1
+            let old = Self.select(fadeFrom, raw: (rawL, rawR), shaped: shaped)
+            let out: (Float, Float)
+            switch (fadeFrom == .standard, placement == .standard) {
+            case (true, false):
+                let wet = limiter.process(left: new.0, right: new.1)
+                out = (rawL * (1 - alpha) + wet.0 * alpha, rawR * (1 - alpha) + wet.1 * alpha)
+            case (false, true):
+                let wet = limiter.process(left: old.0, right: old.1)
+                out = (wet.0 * (1 - alpha) + rawL * alpha, wet.1 * (1 - alpha) + rawR * alpha)
+            case (true, true):
+                out = (rawL, rawR)
+            case (false, false):
+                out = limiter.process(left: old.0 * (1 - alpha) + new.0 * alpha,
+                                      right: old.1 * (1 - alpha) + new.1 * alpha)
+            }
+            left[i] = out.0
+            right[i] = out.1
+        }
+    }
+
+    /// Every stage's output for one stereo sample; all filters advance together.
+    private struct Shaped {
+        var aboveL: Float, aboveR: Float
+        var baseL: Float, baseR: Float
+        var crossL: Float, crossR: Float
+    }
+
+    @inline(__always)
+    private mutating func shape(_ rawL: Float, _ rawR: Float) -> Shaped {
+        let baseL = boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(rawL))) * aboveMacLevel
+        let baseR = boxyCutRight.process(warmBodyRight.process(highPassRight.process(rawR))) * aboveMacLevel
+        // The high shelf is linear, so shelving the scaled signal equals scaling the shelved one.
+        return Shaped(aboveL: highShelfLeft.process(baseL), aboveR: highShelfRight.process(baseR),
+                      baseL: baseL, baseR: baseR,
+                      crossL: crossfeedLowPassL.process(baseL), crossR: crossfeedLowPassR.process(baseR))
+    }
+
+    /// The pre-limiter output of a placement.
+    @inline(__always)
+    private static func select(_ placement: SpeakerPlacement, raw: (Float, Float), shaped s: Shaped) -> (Float, Float) {
         switch placement {
         case .standard:
-            break
-        case .aboveMac, .belowMac:
-            // Transparent, profile-adaptive shaping: preserves natural Mac voicing while
-            // protecting small drivers from sub-bass excursion and gently shelving treble.
-            // In `.belowMac`, the iPad sits closest to the listener so Mac trims slightly (-0.5 dB)
-            // to sit as warm ambient depth above.
-            let level = placement == .belowMac ? aboveMacLevel * 0.94 : aboveMacLevel
-            if let right {
-                for i in 0..<frames {
-                    let rawL = left[i], rawR = right[i]
-                    let shapedL = highShelfLeft.process(boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(rawL)))) * level
-                    let shapedR = highShelfRight.process(boxyCutRight.process(warmBodyRight.process(highPassRight.process(rawR)))) * level
-                    let (wetL, wetR) = limiter.process(left: shapedL, right: shapedR)
-                    if crossfadeRemaining > 0 {
-                        let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
-                        left[i] = rawL * (1 - alpha) + wetL * alpha
-                        right[i] = rawR * (1 - alpha) + wetR * alpha
-                        crossfadeRemaining -= 1
-                    } else {
-                        left[i] = wetL
-                        right[i] = wetR
-                    }
-                }
-            } else {
-                for i in 0..<frames {
-                    let rawL = left[i]
-                    let shapedL = highShelfLeft.process(boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(rawL)))) * level
-                    let wetL = limiter.processMono(shapedL)
-                    if crossfadeRemaining > 0 {
-                        let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
-                        left[i] = rawL * (1 - alpha) + wetL * alpha
-                        crossfadeRemaining -= 1
-                    } else {
-                        left[i] = wetL
-                    }
-                }
-            }
+            return raw
+        case .aboveMac:
+            // Transparent, profile-adaptive shaping: protects small drivers from sub-bass
+            // excursion and gently shelves treble.
+            return (s.aboveL, s.aboveR)
+        case .belowMac:
+            // The iPad sits closest to the listener, so the Mac trims slightly (-0.5 dB).
+            return (s.aboveL * 0.94, s.aboveR * 0.94)
         case .leftOfMac:
-            // iPad is on the left -> Mac emphasizes Right channel with <1.2 kHz low-pass Left crossfeed
-            // (eliminates treble comb-filtering across two displays while locking center vocals).
-            guard let right else { return }
-            let level = aboveMacLevel
-            for i in 0..<frames {
-                let rawL = left[i], rawR = right[i]
-                let l = boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(rawL))) * level
-                let r = boxyCutRight.process(warmBodyRight.process(highPassRight.process(rawR))) * level
-                let crossL = crossfeedLowPassL.process(l)
-                let (wetL, wetR) = limiter.process(left: 0.24 * crossL + 0.80 * r,
-                                                   right: 0.12 * crossL + 0.92 * r)
-                if crossfadeRemaining > 0 {
-                    let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
-                    left[i] = rawL * (1 - alpha) + wetL * alpha
-                    right[i] = rawR * (1 - alpha) + wetR * alpha
-                    crossfadeRemaining -= 1
-                } else {
-                    left[i] = wetL
-                    right[i] = wetR
-                }
-            }
+            // iPad on the left: the Mac emphasizes Right with a <1.2 kHz low-passed Left crossfeed.
+            return (0.24 * s.crossL + 0.80 * s.baseR, 0.12 * s.crossL + 0.92 * s.baseR)
         case .rightOfMac:
-            // iPad is on the right -> Mac emphasizes Left channel with <1.2 kHz low-pass Right crossfeed.
-            guard let right else { return }
-            let level = aboveMacLevel
-            for i in 0..<frames {
-                let rawL = left[i], rawR = right[i]
-                let l = boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(rawL))) * level
-                let r = boxyCutRight.process(warmBodyRight.process(highPassRight.process(rawR))) * level
-                let crossR = crossfeedLowPassR.process(r)
-                let (wetL, wetR) = limiter.process(left: 0.92 * l + 0.12 * crossR,
-                                                   right: 0.80 * l + 0.24 * crossR)
-                if crossfadeRemaining > 0 {
-                    let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
-                    left[i] = rawL * (1 - alpha) + wetL * alpha
-                    right[i] = rawR * (1 - alpha) + wetR * alpha
-                    crossfadeRemaining -= 1
-                } else {
-                    left[i] = wetL
-                    right[i] = wetR
-                }
+            // iPad on the right: the Mac emphasizes Left with a <1.2 kHz low-passed Right crossfeed.
+            return (0.92 * s.baseL + 0.12 * s.crossR, 0.80 * s.baseL + 0.24 * s.crossR)
+        }
+    }
+
+    /// One channel: only Above and Below shape it; Left and Right need stereo and pass it on.
+    private mutating func processMono(_ left: UnsafeMutablePointer<Float>, frames: Int, placement: SpeakerPlacement) {
+        func mono(_ p: SpeakerPlacement, raw: Float, shaped: Float) -> (value: Float, wet: Bool) {
+            switch p {
+            case .aboveMac: return (shaped, true)
+            case .belowMac: return (shaped * 0.94, true)
+            case .standard, .leftOfMac, .rightOfMac: return (raw, false)
             }
         }
+        for i in 0..<frames {
+            let raw = left[i]
+            let shaped = highShelfLeft.process(
+                boxyCutLeft.process(warmBodyLeft.process(highPassLeft.process(raw))) * aboveMacLevel)
+            let new = mono(placement, raw: raw, shaped: shaped)
+            guard crossfadeRemaining > 0 else {
+                left[i] = new.wet ? limiter.processMono(new.value) : new.value
+                continue
+            }
+            let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
+            crossfadeRemaining -= 1
+            let old = mono(fadeFrom, raw: raw, shaped: shaped)
+            if old.wet && new.wet {
+                left[i] = limiter.processMono(old.value * (1 - alpha) + new.value * alpha)
+            } else {
+                let oldOut = old.wet ? limiter.processMono(old.value) : old.value
+                let newOut = new.wet ? limiter.processMono(new.value) : new.value
+                left[i] = oldOut * (1 - alpha) + newOut * alpha
+            }
+        }
+    }
+
+    private mutating func resetFilters() {
+        highPassLeft.reset()
+        highPassRight.reset()
+        warmBodyLeft.reset()
+        warmBodyRight.reset()
+        boxyCutLeft.reset()
+        boxyCutRight.reset()
+        highShelfLeft.reset()
+        highShelfRight.reset()
+        crossfeedLowPassL.reset()
+        crossfeedLowPassR.reset()
+        limiter.reset()
     }
 
     /// Recommended Sync delay (ms) for Both Speakers based on active transport.
@@ -877,82 +939,98 @@ public struct IPadStageDSP: Sendable {
 
     /// Processes interleaved Int16 stereo samples continuously across packets.
     /// `.standard` returns the original buffer untouched (bit-exact zero copy).
+    /// The placement a running crossfade comes from, and its frames left (10 ms).
+    private var fadeFrom: SpeakerPlacement = .standard
+    private var hasPlayed = false
+    private var crossfadeRemaining = 0
+    private static let crossfadeFrames = 480
+
+    /// A placement change crossfades over 10 ms from the old placement's output to
+    /// the new one's, computed from the same running filters (review N-2).
     public mutating func process(_ samples: [Int16], channels: Int, placement: SpeakerPlacement) -> [Int16] {
         if placement != lastPlacement {
-            reset()
+            if lastPlacement == .standard && crossfadeRemaining == 0 { reset() }
+            fadeFrom = lastPlacement
             lastPlacement = placement
+            // Before the first sound there is nothing to fade from.
+            crossfadeRemaining = hasPlayed ? Self.crossfadeFrames : 0
         }
-        guard placement != .standard, channels == 2, samples.count >= 2 else { return samples }
+        guard channels == 2, samples.count >= 2 else { return samples }
+        hasPlayed = true
+        if placement == .standard && crossfadeRemaining == 0 { return samples }
 
         let frameCount = samples.count / 2
         var out = samples
         let invScale: Float = 1.0 / 32767.0
-        let headroomGain: Float = 0.92
-
-        switch placement {
-        case .standard:
-            return samples
-        case .aboveMac, .belowMac:
-            // Tight mono bass (<160 Hz Side -65%) + natural stereo width (>450 Hz Side +14%)
-            // so center vocals stay dry and intimate without exaggerating vocal room reverb.
-            let highSideBoost: Float = 0.14
-            let bassSideAtten: Float = 0.65
-            for i in 0..<frameCount {
-                let idx = i * 2
-                let inL = Float(out[idx]) * invScale
-                let inR = Float(out[idx + 1]) * invScale
-
-                let eqL = highTameL.process(midLiftL.process(mudCutL.process(subGuardL.process(inL))))
-                let eqR = highTameR.process(midLiftR.process(mudCutR.process(subGuardR.process(inR))))
-
-                let mid = (eqL + eqR) * 0.5
-                let side = (eqL - eqR) * 0.5
-                let sideLow = sideBassLowPass.process(side)
-                let sideHigh = sideHighPass.process(side)
-                let wideSide = side - sideLow * bassSideAtten + sideHigh * highSideBoost
-
-                let (outL, outR) = limiter.process(left: (mid + wideSide) * headroomGain,
-                                                   right: (mid - wideSide) * headroomGain)
-
-                out[idx] = ditheredInt16(outL)
-                out[idx + 1] = ditheredInt16(outR)
+        for i in 0..<frameCount {
+            let idx = i * 2
+            let inL = Float(out[idx]) * invScale
+            let inR = Float(out[idx + 1]) * invScale
+            let shaped = shape(inL, inR)
+            let new = Self.select(placement, raw: (inL, inR), shaped: shaped)
+            let result: (Float, Float)
+            if crossfadeRemaining > 0 {
+                let alpha = 1.0 - Float(crossfadeRemaining) / Float(Self.crossfadeFrames)
+                crossfadeRemaining -= 1
+                let old = Self.select(fadeFrom, raw: (inL, inR), shaped: shaped)
+                switch (fadeFrom == .standard, placement == .standard) {
+                case (true, false):
+                    let wet = limiter.process(left: new.0, right: new.1)
+                    result = (inL * (1 - alpha) + wet.0 * alpha, inR * (1 - alpha) + wet.1 * alpha)
+                case (false, true):
+                    let wet = limiter.process(left: old.0, right: old.1)
+                    result = (wet.0 * (1 - alpha) + inL * alpha, wet.1 * (1 - alpha) + inR * alpha)
+                case (true, true):
+                    result = (inL, inR)
+                case (false, false):
+                    result = limiter.process(left: old.0 * (1 - alpha) + new.0 * alpha,
+                                             right: old.1 * (1 - alpha) + new.1 * alpha)
+                }
+            } else {
+                result = limiter.process(left: new.0, right: new.1)
             }
-        case .leftOfMac:
-            // iPad on the left: clean mud-free mid + tamed highs + <1.2 kHz R crossfeed.
-            for i in 0..<frameCount {
-                let idx = i * 2
-                let inL = Float(out[idx]) * invScale
-                let inR = Float(out[idx + 1]) * invScale
-
-                let eqL = highTameL.process(midLiftL.process(mudCutL.process(subGuardL.process(inL))))
-                let eqR = highTameR.process(midLiftR.process(mudCutR.process(subGuardR.process(inR))))
-                let crossR = crossfeedLowPassR.process(eqR)
-
-                let (outL, outR) = limiter.process(left: (0.92 * eqL + 0.12 * crossR) * headroomGain,
-                                                   right: (0.76 * eqL + 0.28 * crossR) * headroomGain)
-
-                out[idx] = ditheredInt16(outL)
-                out[idx + 1] = ditheredInt16(outR)
-            }
-        case .rightOfMac:
-            // iPad on the right: clean mud-free mid + tamed highs + <1.2 kHz L crossfeed.
-            for i in 0..<frameCount {
-                let idx = i * 2
-                let inL = Float(out[idx]) * invScale
-                let inR = Float(out[idx + 1]) * invScale
-
-                let eqL = highTameL.process(midLiftL.process(mudCutL.process(subGuardL.process(inL))))
-                let eqR = highTameR.process(midLiftR.process(mudCutR.process(subGuardR.process(inR))))
-                let crossL = crossfeedLowPassL.process(eqL)
-
-                let (outL, outR) = limiter.process(left: (0.28 * crossL + 0.76 * eqR) * headroomGain,
-                                                   right: (0.12 * crossL + 0.92 * eqR) * headroomGain)
-
-                out[idx] = ditheredInt16(outL)
-                out[idx + 1] = ditheredInt16(outR)
-            }
+            out[idx] = ditheredInt16(result.0)
+            out[idx + 1] = ditheredInt16(result.1)
         }
         return out
+    }
+
+    private struct Shaped {
+        var eqL: Float, eqR: Float
+        var wideSide: Float
+        var crossL: Float, crossR: Float
+    }
+
+    /// Every stage for one stereo sample; all filters advance together.
+    @inline(__always)
+    private mutating func shape(_ inL: Float, _ inR: Float) -> Shaped {
+        let eqL = highTameL.process(midLiftL.process(mudCutL.process(subGuardL.process(inL))))
+        let eqR = highTameR.process(midLiftR.process(mudCutR.process(subGuardR.process(inR))))
+        // Tight mono bass (<160 Hz Side -65%) + natural stereo width (>450 Hz Side +14%)
+        // so center vocals stay dry and intimate without exaggerating vocal room reverb.
+        let side = (eqL - eqR) * 0.5
+        let wideSide = side - sideBassLowPass.process(side) * 0.65 + sideHighPass.process(side) * 0.14
+        return Shaped(eqL: eqL, eqR: eqR, wideSide: wideSide,
+                      crossL: crossfeedLowPassL.process(eqL), crossR: crossfeedLowPassR.process(eqR))
+    }
+
+    /// The pre-limiter output of a placement.
+    @inline(__always)
+    private static func select(_ placement: SpeakerPlacement, raw: (Float, Float), shaped s: Shaped) -> (Float, Float) {
+        let headroomGain: Float = 0.92
+        switch placement {
+        case .standard:
+            return raw
+        case .aboveMac, .belowMac:
+            let mid = (s.eqL + s.eqR) * 0.5
+            return ((mid + s.wideSide) * headroomGain, (mid - s.wideSide) * headroomGain)
+        case .leftOfMac:
+            // iPad on the left: clean mud-free mid + tamed highs + <1.2 kHz R crossfeed.
+            return ((0.92 * s.eqL + 0.12 * s.crossR) * headroomGain, (0.76 * s.eqL + 0.28 * s.crossR) * headroomGain)
+        case .rightOfMac:
+            // iPad on the right: clean mud-free mid + tamed highs + <1.2 kHz L crossfeed.
+            return ((0.28 * s.crossL + 0.76 * s.eqR) * headroomGain, (0.12 * s.crossL + 0.92 * s.eqR) * headroomGain)
+        }
     }
 
     /// Fast xorshift32 TPDF dither (+/- 1 LSB triangular distribution) for smooth quiet tails.

@@ -469,7 +469,7 @@ struct SetupAssistantView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("WiredDisplay stays in your top menu bar so you can adjust Display Space, Sound, Input, or Wi-Fi anytime.")
+                Text("WiredDisplay stays in your top menu bar so you can adjust Display Space, Sound, Input, or Wi-Fi anytime. If macOS hides the menu bar icon, open WiredDisplay from Applications or Spotlight to open Settings.")
                     .font(.system(size: 12))
                     .lineSpacing(2.5)
                     .foregroundStyle(.secondary.opacity(0.88))

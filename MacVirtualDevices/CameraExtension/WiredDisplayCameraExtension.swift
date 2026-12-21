@@ -188,6 +188,7 @@ final class WiredDisplayCameraDeviceSource: NSObject, CMIOExtensionDeviceSource 
     }
 
     func handleClientDisconnect(_ client: CMIOExtensionClient) {
+        sinkStreamSource.releaseOwner(client)
         streamQueue.async { [weak self] in
             guard let self else { return }
             if self.sinkClient == client {
@@ -376,7 +377,10 @@ final class WiredDisplaySinkStreamSource: NSObject, CMIOExtensionStreamSource {
     let formats: [CMIOExtensionStreamFormat]
     private unowned let device: WiredDisplayCameraDeviceSource
     private var activeFormatIndex = 0
+    private let ownerLock = NSLock()
     private var authorizedClient: CMIOExtensionClient?
+    private var policy = CameraSinkPolicy(
+        hostSigningIDs: CameraSinkPolicy.hostSigningIDs(forExtensionBundleID: Bundle.main.bundleIdentifier))
 
     init(localizedName: String, streamID: UUID, streamFormat: CMIOExtensionStreamFormat, device: WiredDisplayCameraDeviceSource) {
         self.formats = [streamFormat]
@@ -419,22 +423,44 @@ final class WiredDisplaySinkStreamSource: NSObject, CMIOExtensionStreamSource {
     }
 
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
-        // Note: CMIOExtension runs sandboxed as `_cmiodalassistants` (UID 262), where
-        // `client.signingID` is nil for our host and cross-UID `SecCodeCopyGuestWithAttributes`
-        // fails with EPERM (100001). Accept the sink client so WiredDisplayHost can stream frames.
+        // CMIOExtension runs sandboxed as `_cmiodalassistants` (UID 262), where `client.signingID`
+        // is nil for our host and cross-UID `SecCodeCopyGuestWithAttributes` fails with EPERM
+        // (100001), so the host cannot be proven. CameraSinkPolicy refuses another signed app and
+        // a second client while one owns the sink (CL-021).
+        ownerLock.lock()
+        defer { ownerLock.unlock() }
+        guard policy.authorize(clientID: client.clientID, signingID: client.signingID) else {
+            os_log(.info, log: log, "Sink refused for client %{public}@", client.signingID ?? "unsigned")
+            return false
+        }
         authorizedClient = client
         return true
     }
 
     func startStream() throws {
-        guard let client = authorizedClient else {
+        ownerLock.lock()
+        let client = authorizedClient
+        ownerLock.unlock()
+        guard let client else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(kCMIOHardwareNotRunningError))
         }
         device.startSinkStreaming(client: client)
     }
 
     func stopStream() throws {
+        ownerLock.lock()
+        policy.release(clientID: nil)
+        authorizedClient = nil
+        ownerLock.unlock()
         device.stopSinkStreaming()
+    }
+
+    /// The owner went away without stopping: free the sink for the next host session.
+    func releaseOwner(_ client: CMIOExtensionClient) {
+        ownerLock.lock()
+        policy.release(clientID: client.clientID)
+        if authorizedClient == client { authorizedClient = nil }
+        ownerLock.unlock()
     }
 }
 

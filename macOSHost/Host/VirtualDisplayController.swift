@@ -178,22 +178,92 @@ final class VirtualDisplayController {
         return count > 1
     }
 
+    enum MirrorOptimize: String, CaseIterable, Sendable, Equatable {
+        case mac
+        case iPad
+
+        var title: String {
+            switch self {
+            case .mac:  return "Mac"
+            case .iPad: return "iPad"
+            }
+        }
+    }
+
+    /// Returns the other display in our mirror set (whether we mirror it or it mirrors us).
+    private func mirrorPartnerDisplayID() -> CGDirectDisplayID? {
+        guard let displayID, CGDisplayIsOnline(displayID) != 0, CGDisplayIsInMirrorSet(displayID) != 0 else { return nil }
+        let primary = CGDisplayPrimaryDisplay(displayID)
+        if primary != displayID && primary != kCGNullDirectDisplay { return primary }
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        guard CGGetOnlineDisplayList(32, &ids, &count) == .success else { return nil }
+        for id in ids.prefix(Int(count)) where id != displayID && id != kCGNullDirectDisplay {
+            if CGDisplayMirrorsDisplay(id) == displayID || CGDisplayPrimaryDisplay(id) == displayID {
+                return id
+            }
+        }
+        return nil
+    }
+
+    /// True when the virtual display is currently in a mirror set with another display
+    /// (both "Optimize for Mac" and "Optimize for iPad").
+    var isMirroringMainDisplay: Bool {
+        mirrorPartnerDisplayID() != nil
+    }
+
+    /// Which display drives the shared resolution when mirroring is active.
+    var mirrorOptimizeTarget: MirrorOptimize {
+        guard let displayID, isMirroringMainDisplay else { return .mac }
+        return CGDisplayPrimaryDisplay(displayID) == displayID ? .iPad : .mac
+    }
+
+    /// True when another display exists alongside WiredDisplay's virtual display,
+    /// so mirroring is safe (never available on a headless single-display Mac).
+    var canMirrorMainDisplay: Bool {
+        guard let displayID, CGDisplayIsOnline(displayID) != 0 else { return false }
+        if isMirroringMainDisplay { return true }
+        return isExtendedDisplay
+    }
+
     /// Infers where our virtual display sits relative to the main display (nil if headless/mirrored).
     func currentPosition() -> DisplayPosition? {
+        currentPlacement()?.edge
+    }
+
+    /// Infers the exact edge + along-edge alignment of our virtual display relative to the main display.
+    func currentPlacement() -> DisplayPlacement? {
         guard let displayID, isExtendedDisplay else { return nil }
         let mainBounds = CGDisplayBounds(CGMainDisplayID())
         let virtualBounds = CGDisplayBounds(displayID)
-        return DisplayPosition.infer(displayBounds: virtualBounds, relativeTo: mainBounds)
+        return DisplayPlacement.infer(displayBounds: virtualBounds, relativeTo: mainBounds)
+    }
+
+    /// Point sizes of the Mac's main display and WiredDisplay's virtual display for visual arrangement.
+    func displayGeometry() -> (mainSize: CGSize, virtualSize: CGSize)? {
+        guard let displayID, CGDisplayIsOnline(displayID) != 0 else { return nil }
+        let mainSize = CGDisplayBounds(CGMainDisplayID()).size
+        let virtualSize = CGDisplayBounds(displayID).size
+        guard mainSize.width > 0, mainSize.height > 0, virtualSize.width > 0, virtualSize.height > 0 else { return nil }
+        return (mainSize, virtualSize)
     }
 
     /// Moves ONLY WiredDisplay's own virtual display relative to the main display.
     /// Never changes the main display or mirroring (D-015).
     @discardableResult
     func setPosition(_ position: DisplayPosition) -> Bool {
+        setPlacement(.centered(position))
+    }
+
+    /// Moves ONLY WiredDisplay's own virtual display to the given edge and along-edge alignment.
+    @discardableResult
+    func setPlacement(_ placement: DisplayPlacement) -> Bool {
         guard let displayID, isExtendedDisplay else { return false }
         let mainBounds = CGDisplayBounds(CGMainDisplayID())
         let virtualBounds = CGDisplayBounds(displayID)
-        let origin = position.origin(for: virtualBounds.size, relativeTo: mainBounds)
+        let origin = placement.origin(for: virtualBounds.size, relativeTo: mainBounds)
+        guard origin.x.isFinite, origin.y.isFinite,
+              abs(origin.x) < Double(Int32.max / 2), abs(origin.y) < Double(Int32.max / 2) else { return false }
         var change: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&change) == .success, let change else { return false }
         guard CGConfigureDisplayOrigin(change, displayID, Int32(origin.x), Int32(origin.y)) == .success,
@@ -203,7 +273,82 @@ final class VirtualDisplayController {
         }
         let ok = CGCompleteDisplayConfiguration(change, .forSession) == .success
         if ok {
-            Log.info("virtual display \(displayID) positioned \(position.rawValue) of main display at (\(Int(origin.x)), \(Int(origin.y)))")
+            Log.info("virtual display \(displayID) positioned \(placement.edge.rawValue) (align \(String(format: "%.2f", placement.alignment))) of main display at (\(Int(origin.x)), \(Int(origin.y)))")
+        }
+        return ok
+    }
+
+    /// Unmirrors `displayID` and any display mirroring it, restoring `restoreMainID`
+    /// to origin `(0, 0)` when `displayID` had temporarily been the mirror primary.
+    @discardableResult
+    private func unmirrorAll(for displayID: CGDirectDisplayID, restoreMainID: CGDirectDisplayID?) -> Bool {
+        var change: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&change) == .success, let change else { return false }
+        var status: CGError = .success
+        if CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay {
+            status = CGConfigureDisplayMirrorOfDisplay(change, displayID, kCGNullDirectDisplay)
+        }
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        if status == .success, CGGetOnlineDisplayList(32, &ids, &count) == .success {
+            for id in ids.prefix(Int(count)) where id != displayID && CGDisplayMirrorsDisplay(id) == displayID {
+                status = CGConfigureDisplayMirrorOfDisplay(change, id, kCGNullDirectDisplay)
+                if status != .success { break }
+            }
+        }
+        if status == .success, let restoreMainID, restoreMainID != displayID, restoreMainID != kCGNullDirectDisplay {
+            // Ensure the Mac's physical/main display returns to (0, 0) as CGMainDisplayID()
+            // after Optimize for iPad had temporarily made displayID the mirror primary.
+            _ = CGConfigureDisplayOrigin(change, restoreMainID, 0, 0)
+        }
+        guard status == .success else {
+            CGCancelDisplayConfiguration(change)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(change, .forSession) == .success
+    }
+
+    /// Toggles mirroring between the Mac's main display and WiredDisplay's own virtual display
+    /// (owner decision P-070). `optimizeFor == .iPad` makes the iPad's virtual display the mirror
+    /// primary so the iPad fills its 4:3 HiDPI panel without letterboxing; turning mirroring off
+    /// or ending the session always unmirrors cleanly and restores the Mac display to `(0, 0)`.
+    @discardableResult
+    func setMirrorMainDisplay(_ enabled: Bool, optimizeFor: MirrorOptimize = .mac) -> Bool {
+        guard let displayID, canMirrorMainDisplay else { return false }
+        let currentlyMirroring = isMirroringMainDisplay
+        let currentTarget = mirrorOptimizeTarget
+        if enabled == currentlyMirroring && (!enabled || currentTarget == optimizeFor) {
+            return true
+        }
+        let partnerID = mirrorPartnerDisplayID() ?? CGMainDisplayID()
+        guard partnerID != displayID && partnerID != kCGNullDirectDisplay else { return false }
+
+        if !enabled {
+            let ok = unmirrorAll(for: displayID, restoreMainID: currentTarget == .iPad ? partnerID : nil)
+            if ok { Log.info("virtual display \(displayID) mirroring partner \(partnerID): off") }
+            return ok
+        }
+
+        // Switching direction (Mac <-> iPad) uses two separate transactions so WindowServer
+        // commits the unmirror before applying the reversed mirror relationship.
+        if currentlyMirroring && currentTarget != optimizeFor {
+            guard unmirrorAll(for: displayID, restoreMainID: currentTarget == .iPad ? partnerID : nil) else {
+                return false
+            }
+        }
+
+        var change: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&change) == .success, let change else { return false }
+        let status: CGError = optimizeFor == .iPad
+            ? CGConfigureDisplayMirrorOfDisplay(change, partnerID, displayID)
+            : CGConfigureDisplayMirrorOfDisplay(change, displayID, partnerID)
+        guard status == .success else {
+            CGCancelDisplayConfiguration(change)
+            return false
+        }
+        let ok = CGCompleteDisplayConfiguration(change, .forSession) == .success
+        if ok {
+            Log.info("virtual display \(displayID) mirroring partner \(partnerID): on (optimize for \(optimizeFor.rawValue))")
         }
         return ok
     }
@@ -211,6 +356,11 @@ final class VirtualDisplayController {
     func destroy() {
         guard let handle else { return }
         let id = handle.displayID
+        if CGDisplayIsInMirrorSet(id) != 0 {
+            let partner = mirrorPartnerDisplayID()
+            let wasPrimary = CGDisplayPrimaryDisplay(id) == id
+            _ = unmirrorAll(for: id, restoreMainID: wasPrimary ? partner : nil)
+        }
         handle.invalidate()
         self.handle = nil
         Log.info("virtual display \(id) released")

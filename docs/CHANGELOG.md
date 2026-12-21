@@ -5228,3 +5228,473 @@ The jump (warp 0.64) also came before the icon had collapsed (0.78), so the inwa
 - The notarized DMG.
 - Publishing `public:main`, `gh release`, the Homebrew tap and the website.
 - `AGENTS.md` State.
+
+## CHANGE ID: P1-329 — WiredDisplay 0.5.19 released (K-053, owner decision P-062)
+
+**Owner (P-062):** "Ya, rilis sekarang". The owner accepted releasing without Codex's review. The K-038, K-040 and K-026 hardware tests and the 20-cycle lock series had not been run.
+
+**Released:**
+- **DMG:** `dist/WiredDisplay-0.5.19.dmg` (5.8 MB).
+  - Notarized (Accepted) and stapled. `spctl` reports "Notarized Developer ID". arm64 only.
+  - SHA-256 `5902e0e6e8d472c19fb2744a58265bc276a3a63fde1594ecd6bcc8ad02d08990`.
+  - Content scan: the only identifiers are the Developer ID certificate in the code signatures (D-047) and the public handle in GitHub links.
+- **`public:main`:** commit `445f7f2` (tree `7f22303`). The identifier scan was clean.
+- **GitHub release:** `v0.5.19` (Latest), with the DMG and `PANDUAN-INSTALASI.txt`.
+- **Homebrew:** `sibawono/homebrew-tap` cask 0.5.19 (commit `7677304`). The download URL returns 200.
+- **iPad:**
+  - 0.5.19 (35) is on TestFlight. It still has the old What's New.
+  - 0.5.19 (36) is archived for the owner to upload through Organizer. Build 36 is set on the `xcodebuild` command line, so the source stays at 35.
+- **Website** (separate project), deployed to Cloudflare Pages and live on the site:
+  - `VERSION` 0.5.19, `hero.badge`, and `new.*` in EN and ID.
+  - The DMG size.
+  - Support "Checked with version".
+  - Privacy: the camera and microphone per Mac, and Shared Clipboard off on new installs.
+
+**Not done:**
+- Website screenshots from the released build.
+- Re-checking the guide articles and the comparison table.
+- New share images.
+## CHANGE ID: P1-330 — Fixes from Codex's review of 0.5.19 (K-057)
+
+**Why:** Codex reviewed the 0.5.19 release (K-056). It found that two earlier fixes, CL-002 and CL-010 (P1-323), did not fail closed when the Keychain could not be read or written. It also found four weak tests or measurements, and a probe that reported success after a failure.
+
+**Pairing (CL-002):**
+- Forgetting a device now saves the "ask before pairing" marker before it removes anything. If saving fails, nothing is removed and the error is shown.
+- This run still asks before pairing either way.
+- A marker that cannot be read counts as set.
+- A paired-device list that cannot be read is not treated as empty. An unknown iPad is never paired without asking because of a read error.
+
+**Face ID key (CL-010):**
+- A read error on the pinned biometric key is no longer taken as "no key yet". The key is neither pinned nor used.
+- First-time pinning reads storage again under the lock, and refuses if a key is already pinned.
+
+**Measurement and tests:**
+- CR-001: `FrameRateMeter` no longer reads one interval short after the first window. Steady 60 and 120 Hz now read 60.0 and 120.0 in every window.
+- CR-002: the codec round-trip tests fail when the encoder reports an error or returns fewer frames than it was given. Dropping one encoded frame now fails all three tests.
+- CR-003: those tests read the encoder's callback data under a lock. ThreadSanitizer is clean.
+- CR-010: new tests cover `PendingSendScheduler`, the scheduler the transport actually uses: priority order, cursor coalescing, queue limits, and waiting for a keyframe.
+- `wd-vdisplay-probe resize-test` exits with an error when a resize fails, and counts the seven targets correctly.
+
+**Tests:** `swift test`: 426 XCTest passed, 0 failed (13 new), and 24 Swift Testing tests passed. The codec tests pass under `--sanitize=thread`.
+
+**Not verified:**
+- A real Keychain failure on this Mac.
+- The probe on hardware.
+- These fixes still need Codex's targeted review.
+
+## CHANGE ID: P1-331 — Brightness action keys reach the iPad first, even with BetterDisplay (K-058)
+
+**Owner:** "jika ada perbaikan agar tombol brightnerss f1/f2 ini berjalan dengan auto detect akan sangat membantu. sehingga end user cukup tekan action key saja."
+
+**What a key trace showed** (`--trace-keys`, 2026-12-20 20:14, with BetterDisplay running):
+- The Mac keyboard's brightness action keys arrive at WiredDisplay's HID-level tap as key codes 107 (F14) and 113 (F15), not as system-defined brightness events.
+- The host passed them on, so BetterDisplay dimmed the virtual display instead of the iPad.
+
+**Change** (`BrightnessKeys.swift`, new `WDHostCore.BrightnessKeyMap`):
+- F15 and F14 now raise and lower the iPad's brightness while the pointer is on the iPad, or while the iPad is the only display. Command or Control turns them back into ordinary keys.
+- fn+F1/F2 keep working as brightness keys, but only while BetterDisplay, MonitorControl or Lunar is running. Otherwise plain F1 and F2 reach apps again (review finding N-1).
+- The host follows those apps' launch and quit.
+
+**Tests:** 4 new unit tests (`BrightnessKeyMapTests`).
+
+**Device test:** the owner pressed the brightness action keys with the pointer on the iPad and BetterDisplay running: "oke brightness sudah aman".
+
+## CHANGE ID: P1-332 — Speaker placement changes without a click (review N-2, K-058)
+
+**Owner:** "Ya, perbaiki".
+
+**Problem:**
+- **Mac speakers:** going back to Standard dropped the sound to half its level in one sample, then ramped back up over 10 ms.
+- **iPad speakers:** every placement change jumped straight to the new sound, and restarted the filters from zero.
+- **Effect:** both cut the waveform, so a click could be heard when the placement was changed by hand or by Follow Display.
+
+**Change** (`AcousticStage.swift`):
+- Mac mirror and iPad stage now crossfade over 10 ms from the old placement's output to the new one's.
+- Both outputs come from the same running filters.
+- Each crossfade case is handled separately:
+  - Standard to a placement fades in the limited output.
+  - A placement back to Standard fades out the limited output.
+  - Between two placements, the mix goes through the limiter.
+- Before the first audio there is nothing to fade from, so the first block starts at its placement.
+- The steady sound of each placement is unchanged (same filters and gains). The high shelf now follows the level gain; it is linear, so the result is the same.
+
+**Tests:**
+- 2 new tests (`PlacementCrossfadeTests`). On the old code they fail: the iPad jump was 6,051 against a steady limit of 906, and the Mac jump was up to 0.076 against 0.028.
+- `swift test`: 432 XCTest passed, 0 failed, and 24 Swift Testing tests passed.
+
+**Device test:** the owner changed placements while music played with Both Speakers on: "oke aman".
+
+## CHANGE ID: P1-333 — Panel render sample shows a finished audio setup (K-058)
+
+**Owner:** "Ya, commit".
+
+**Problem:** `--render-panel-live` had the Mac speaker on but the Mac's sound not on the iPad. The panel and Settings therefore showed "Audio needs setup" and an orange Audio dot. Users with audio set up do not see these, so the website screenshots showed a warning that is not normal.
+
+**Change** (`main.swift`, render sample only): `sample.macOutputIsIPad = true`. The app's behaviour is unchanged.
+
+**Use:** the 0.5.19 website screenshots (panel, Settings Overview, Settings Display) were rendered with this sample. The UI is the same as the released 0.5.19.
+
+## CHANGE ID: P1-334 — Development metrics on the Mac and the iPad (K-059)
+
+**Owner:** "Usulan lengkap" (P-063).
+
+**Problem:** the logs held free-text lines every 5 s and one sampled frame per 300. Host and iPad lines could not be matched, the iPad had no per-second summary, and nothing recorded thermal state, CPU, GPU or memory. Telling a bug from throttling, or comparing two builds, meant reading logs by hand.
+
+**Change:**
+- `DevMetrics` (`Shared/Session/DevMetrics.swift`) writes one JSON line per second on each side, in a file of its own:
+  - Mac: `~/Library/Logs/WiredDisplayHost.metrics.jsonl`.
+  - iPad: `Documents/client.metrics.jsonl`.
+  - Each file rotates at 20 MB to `*.old.jsonl`.
+- **When it is on:** host `--dev-metrics`; iPad launch argument or user default `-WDDevMetrics YES`; every Debug build. `-WDDevMetrics NO` turns it off. Otherwise `DevMetrics.shared` is nil and each call site costs one nil check. Release behaviour is unchanged.
+- **Line types:**
+  - `snapshot`: per second; samples (n, mean, p50, p95, p99, max), counters, gauges, session context, and system (CPU, memory, threads, thermal state, Low Power Mode).
+  - `frame`: about 1 frame in 30 at each stage.
+  - `event`: session start and end, encoding start, ABR changes, lost frames, decoder stalls and failures.
+- **Matching both sides, with no protocol change (P-064):** both files carry the session ID from the frame headers. Both sides sample the same frames, because they decide from the host send timestamp the header carries. The iPad expresses its times on the Mac's clock with the offset it already estimates from pings.
+- **Mac:**
+  - Capture: interval and frame count.
+  - Encoder: per-lane encode time, conversion time, frame size, dirty share, frames replaced before encode, lane switches, keyframe requests, capture→send queue.
+  - Sending: send-queue wait, socket write time, would-block count, bytes and frames per stream (USB and Wi-Fi), queue depth.
+  - Network and audio: RTT, ABR bitrate, microphone jitter buffer, speaker packets.
+  - GPU utilization and memory from IOAccelerator.
+- **iPad:**
+  - Receiving: frames and bytes, sequence gaps, arrival interval, sent→enqueued.
+  - Presenting: decode, drawable wait, render GPU, submit→glass, present interval, hitches over 1.5 refresh periods, frames with no drawable.
+  - End to end: sent→glass.
+  - Session: clock offset spread, the Mac's live stats, and the speaker jitter buffer.
+  - Device: battery, brightness, screen refresh and app state.
+- **`scripts/metrics-report.py`:** pulls the iPad file over `devicectl` (`--pull`), lists sessions, and summarises one session (throughput, latency, every metric, system, events). For sampled frames seen on both sides it builds a capture→glass breakdown. It also compares against a baseline session or files (`--baseline-*`), and writes per-second CSV and HTML charts.
+
+**Files:** `Shared/Session/DevMetrics.swift`, `Shared/Transport/{TransportMetrics,TransportMode,FramedSocket,NWFramedConnection}.swift`, `macOSHost/Host/{HostDevMetrics,HostController,VideoEncoder,HostAudioBridge,main}.swift`, `iPadOSClient/WiredDisplayClient/Sources/{ClientLog,ClientApp,ClientSession,MetalVideoRenderer}.swift`, `scripts/metrics-report.py`, tests.
+
+**Tests:**
+- 8 new XCTest (`DevMetricsTests`): window percentiles and capacity, snapshot reset and context, providers, file line order, rotation, frame sampling at 60 and 120 Hz, peer clock.
+- 5 new Python tests (`Tests/Scripts/test_metrics_report.py`).
+- `swift test`: 0 failures.
+- `swift build --product WiredDisplayHost` and the iPad app (`xcodebuild`, Debug, generic iOS, no signing): built.
+- One fix along the way: plain modulo sampling picked 1 frame in 15 at a steady 60 Hz period, so the frame choice is now hashed.
+
+**Device test** (owner: "Ya, uji sekarang"): host from this branch with `--dev-metrics`, Debug iPad app, iPad Air 13" (M2) over USB-C, HEVC 4:4:4 10-bit 2732×2048 at 60 Hz. A 60-second animated test window ran on the iPad display.
+- Both files held the same session ID and 77 frames could be followed from capture to the glass.
+- Capture ran at 60 fps (interval p50 16.7 ms), but only 40 fps were encoded: encode + pack p50 19.7 ms, above the 16.7 ms budget. The release build logged 23–25 ms the day before, so this is the known K-038/K-040 problem, not the metrics.
+- iPad submit→glass p50 26 ms (p95 33 ms) is the largest stage after encoding.
+- Mac sent→glass p50 35 ms, p95 42 ms. Capture→glass p50 65 ms, p95 80 ms.
+- Encode time is either ~7–8 ms or ~17 ms with little in between, close to one 60 Hz period.
+
+**Fixes from the device test:**
+- Hitches were counted from the present gap alone, so a still screen (few frames) counted every frame. They now compare the glass gap with the Mac's send gap (`present.added_jitter_ms`); more than half a refresh period is a hitch.
+- JSON numbers are written with at most 3 decimals (`665.338`, not `665.33799999999997`).
+- `metrics-report.py --from/--to` limits a report to a time window.
+- Starting the host binary from a shell made the shell's app responsible for TCC, so the panel asked for Accessibility again. Start it with `open /Applications/WiredDisplayHost.app --args --dev-metrics`.
+- Evidence: `docs/evidence/metrics/2026-12-21-K059/` (report, HTML charts, CSV, both files).
+
+## CHANGE ID: P1-335 — Dev metrics stay on for every build on the owner's Mac and iPad (K-059)
+
+**Owner** (P-065): "untuk di mac ini dan ipad saya tolong setiap pembuatan / reviisi / fixing dan build selanjutnya telemetry ini selalu dipasang ya".
+
+**Problem:** P1-334 metrics needed `--dev-metrics` on every host start and a Debug iPad build. A normal start (login item, `open`) or a Release/TestFlight iPad build had none.
+
+**Change:**
+- `DevMetrics.isEnabled` also turns on when a marker file sits next to the metrics file:
+  - Mac: `~/Library/Logs/WiredDisplayHost.metrics.on`.
+  - iPad: `Documents/client.metrics.on`.
+- The order is: launch argument, then the `WDDevMetrics` user default (which can still turn it off), then the marker, then Debug builds.
+- Unit tests never turn metrics on, even with the marker present.
+- The marker lives outside the app, so it survives rebuilds, reinstalls and TestFlight updates.
+- `scripts/dev-metrics-optin.sh` decides whether a machine opts in: `WD_DEV_METRICS=1/0`, or the local, never-published `docs/evidence/dev-metrics.on`.
+  - `build-host-app.sh` then places the Mac marker.
+  - `install-ipad-app.sh` places the iPad marker over `devicectl`.
+- The builds themselves are unchanged: release DMGs and TestFlight builds for other people carry no marker and log nothing.
+
+**Tests:**
+- 1 new XCTest: the marker sits next to the metrics file, and tests stay off.
+- `swift test`: 0 failures. `Tests/Scripts`: all passed.
+
+**Device test:**
+- Host rebuilt with `build-host-app.sh` and started with plain `open`, without flags.
+- iPad app installed as **Release** with `install-ipad-app.sh`.
+- Both wrote metrics for the same session, and Accessibility stayed granted.
+
+## CHANGE ID: P1-336 — A dropped keyframe request is replayed, so a still screen recovers (review N-3, K-060)
+
+**Owner:** "Ya, perbaiki".
+
+**Problem** (Claude's review N-3, confirmed by Codex as R-020):
+- A keyframe request can be dropped for a newer frame in two places:
+  - a delayed replay that a fresh capture overtook (`stale-replay`);
+  - a prepared frame that a newer one replaced (`prepared-rejected`).
+- Both only set the request flag again. Nothing sent it until the next capture.
+- On a still screen there may be no next capture, so the iPad kept a broken picture.
+
+**Change** (`VideoEncoder.swift`):
+- Both paths now call `restoreKeyframe()`. It keeps the request and, 100 ms later, replays the latest picture as a keyframe if no capture has carried it yet.
+- Only one replay is set up at a time. A replay that is dropped again sets up the next one.
+- Nothing is replayed after `invalidate()`.
+- Conversion failures still only set the flag; they are left as they were.
+
+**Tests:**
+- Codex's probe (`--probe-n3 --race`, applied to a temporary copy and not committed):
+  - old code: 3 of 3 runs still had the request pending 2 s later;
+  - new code: 5 of 5 runs sent a keyframe about 100 ms after the drop, and nothing was pending.
+- The same probe under Thread Sanitizer: 3 runs, no warnings.
+- `swift test`: 442 XCTest passed, 0 failed, and 24 Swift Testing tests passed.
+- Codex's independent A/B check (K-062, R-022), on the same old and new `VideoEncoder.swift`:
+  - control: both versions recover;
+  - `stale-replay`: old code delayed 3 of 3 runs, new code recovered 3 of 3;
+  - `prepared-rejected` (its own probe, which holds a forced frame until a newer one overtakes it): old code delayed 1 of 1, new code recovered 1 of 1.
+
+**Owner (commit):** "Ya, commit".
+
+**Not verified:** on the iPad, and how often this happens there.
+
+## CHANGE ID: P1-337 — The metrics report pulls the iPad file to the path it is given, and the whole file (K-064)
+
+**Owner:** "Ya, perbaiki".
+**Owner (commit):** "Ya, commit dan merge".
+
+**Problem** (found during the IMP-05 experiment, K-063):
+- `scripts/metrics-report.py --pull --client <path>` always saved the iPad file as `client.metrics.jsonl` in that folder. The report then read `<path>`, which held older data or nothing.
+- `devicectl device copy from` stops at 10,000,000 bytes and reports no error. The iPad rotated its file at 20 MB, so a pull of a file past 10 MB lost the newest lines without a warning.
+
+**Change:**
+- `metrics-report.py`: `--pull` writes to the `--client` path, and the rotated file to the same name with `.old.jsonl`, which is the name the report reads. A local `.old` copy is removed when the iPad has none. After each copy the script compares the size with the iPad's file list and warns when the copy is short.
+- `DevMetrics.swift`: the iPad rotates its file at 8 MB, below the copy limit. The host stays at 20 MB.
+- `Tests/Scripts/test_metrics_report.py`: tests for the pull paths, the short-copy check and the iPad rotation size.
+
+**Verified:**
+- `python3 -m unittest discover -s Tests/Scripts`: 23 passed. The rotation test failed before the change.
+- `swift test`: 442 XCTest passed, 0 failed, plus 24 Swift Testing tests.
+- iPad app built and installed; `--pull --client <dir>/uji-nama-sendiri.jsonl` wrote that file and listed the current session from both sides.
+
+## CHANGE ID: P1-289 — Mac: opening the running app shows Settings
+
+**Report (user):** on a MacBook Pro (M5 Pro, macOS 27.2.1), v0.5.18 opened once for setup and then "no longer opens"; no menu bar icon appears.
+
+**Finding:** the app has no Dock icon, and it ignored being opened again while running. If macOS hides the menu bar icon (a full menu bar, the notch, or System Settings › Menu Bar), there was no way back in. The reporter has not confirmed yet that the app was running, so a crash at launch is not ruled out.
+
+**Change:** opening WiredDisplay while it runs now shows Settings, or returns to the Setup Assistant if that is open. The last setup step explains how to get back in if macOS hides the menu bar icon. The guide (EN and ID) explains a hidden icon.
+
+**Verified:** `swift build` and `swift test` pass; 6 real-host reopen tests passed on Release build (close all windows, minimized Settings, open Setup Assistant, Setup light/dark, file notification click, relogin). Rebased onto `main` (`853a0e7`) and re-verified.
+
+## CHANGE ID: P1-338 — Per-frame development trace (DevTrace, Telemetry P0 v4.1, K-066)
+
+**Owner** (P-066): "Oke, eksekusi plan v4.1 sekarang" (K1 TestFlight tester path deferred; K2 always on for the owner's devices under hard storage caps).
+
+**Change:**
+- `Shared/Session/DevTrace.swift`: fixed-size `TraceFrame` ring buffer (8,192 slots) and in-flight slot table (256 entries) under `OSAllocatedUnfairLock`, serialized to JSONL on a `.utility` writer queue (1 s flush). Runs whenever `DevMetrics` is on, unless `WDDevTrace` is `NO` (host also `--dev-trace off`). No protocol changes, no new UI.
+- Hard storage budget (`TraceStore.Budget`): 8 MB max per part, 4 GB total on Mac / 3 GB on iPad, 14-day max age, pauses (`storage_low`) when volume free space drops below `max(20 GB, 10%)` on Mac or `max(10 GB, 10%)` on iPad, resumes 2 GB above that (`storage_ok`), rescans disk size on start, deletes only trace part files.
+- Host wiring (`CaptureEngine.swift`, `VideoEncoder.swift`, `HostController.swift`, `HostDevMetrics.swift`, `TransportMetrics.swift`, `main.swift`): records `d1`–`d7`, `lane`, `key`, `replay`, `bytes`, `dirty`, `cap_pts`, `qd`, drops, `sck_status`, power/AC/battery/thermal/memory events, and `meta` (`hw.model`, `fps_target`).
+- iPad wiring (`ClientLog.swift`, `ClientSession.swift`, `MetalVideoRenderer.swift`): records `d8`–`d13`, `dreq`, `dacq`, `g0`, `g1`, `path`, `shown`, drops, `clock` offset events, `clock_check` (`CLOCK_UPTIME_RAW` vs `CACurrentMediaTime`), and power/thermal events.
+- Report (`scripts/metrics-report.py`): `--trace`, `--trace-host`, `--trace-client`, `--pull` copies `Documents/trace` with short-part detection, joins host + iPad by `wts`, computes stage waterfall (`d1`–`d13`), 5 s window fps, hitch detection from raw iPad `d13` minus host `d6` gap, drops by reason, power/thermal split, and `--baseline-session` comparison.
+- Docs: `docs/BENCHMARK_SPEC.md` §13 and `AGENTS.md` updated.
+- Second review fixes (Step 6.1 & R-032): fixed unsigned underflow in in-flight slot timeout check; added `beginSession(_:meta:) -> Bool` single-active-session guard and `endSession(_ id: UInt64)` synchronous drain so back-to-back sessions or a second iPad cannot clobber an active trace; fixed `onUnit` early-return leaving open host slots (`.sendRejected`); added missing iPad drop reasons for undecoded/superseded frames; switched `seriesPrefix` to UTC, widened part-number regex to `\d{4,}`, added hourly age check, lock-free `spareEvents` swap, and failed-write backoff; counted `sck_status` before the `imageBuffer` guard in `CaptureEngine`; used raw iPad `d13` for hitch gap and `bisect_right` for clock offset lookup in `metrics-report.py`.
+
+**Verification (TELEMETRY_P0_PLAN v4.1 A1–A8):**
+- **A1 — PASS:** `swift build --product WiredDisplayHost` (0 warnings) and `xcodebuild` iPad Debug & Release (`generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`) all succeeded.
+- **A2 — PASS:** `swift test` passed **456 XCTest** (14 in `DevTraceTests`) + **24 Swift Testing** (0 failures); `python3 -m unittest discover -s Tests/Scripts` passed **33 tests** (10 in `Tests/Scripts/test_trace_report.py`).
+- **A3 — PASS:** unit-tested off-state (`WDDevTrace NO` and unit-test guard) and verified live during A/B `off1`/`off2` runs (`has_trace_sys=False` while `DevMetrics` stayed active).
+- **A4 — PASS:** 10-minute device run (`ac8ff0ddd6aca900`, USB-C 10 Gb/s, HEVC 4:4:4 10-bit 2732×2048 60 Hz): **31,507 / 31,507** frames shown on the iPad had a Mac record (**100.00%**); all iPad trace parts pulled intact (0 short copies, 0 bad lines); worst `clock_check` **0.228 ms** (< 1 ms); measured trace rate **46 MB/h** Mac and **36 MB/h** iPad (well under the 75 / 65 MB/h estimate). Evidence: `docs/evidence/metrics/2026-12-21-K066-10m/report.md`.
+- **A5 — PASS:**
+  - **A5a (`trace.record_ns` p99 < 2,000 ns):** Mac median p50 **500 ns** / median p99 **625 ns** (mean 515 ns); iPad median p50 **541 ns** / median p99 **916 ns** (mean 621 ns).
+  - **A5b (writer CPU < 1% of one core = < 10 ms/s):** Mac `trace.writer_ms` mean **0.87 ms/s** (~0.09% core); iPad mean **1.09 ms/s** (~0.11% core).
+  - **A5c (4×5 min A/B `off1`/`on1`/`off2`/`on2`, thermal nominal, 285 s window each):** `glass_fps` 58.89 (`off`) → **59.09 (`on`, +0.20 fps)**; `encode p50` 8.759 → **8.709 ms (−0.050 ms**, within `|off1−off2| + 0.5 = 0.512 ms`); `submit→glass p50` 28.032 → **26.677 ms (−1.354 ms**, faster and within `|off1−off2| + 0.5 = 1.369 ms`); 0 replaced frames across all 4 runs. Evidence: `docs/evidence/metrics/2026-12-21-K066-AB/summary.json`.
+- **A6 — PASS:** schema/code review and `grep` across Mac & iPad trace files confirmed 0 matches for pixels, window titles, app/file names, clipboard text, or keystrokes.
+- **A7 — PASS:** this CHANGELOG entry.
+- **A8 — PASS:** unit tests verify 10× budget cap, 8 MB part ceiling, 14-day eviction, low-space pause (`storage_low`) & recovery (`storage_ok`), failed-write backoff, and post-crash disk rescan; on-device 10-minute run verified 8 MB part rotation on Mac (`8.0M` + `1.9M` = `10M` `du` vs `trace.folder_mb = 9.922 MB`) and iPad (`7.9M` `du` vs `trace.folder_mb = 7.893 MB`, `dropped = 0`, `paused = False`).
+- **NOT RUN (out of P0 / P-066):** 120 Hz iPad and battery-powered MacBook.
+
+## CHANGE ID: P1-339 — Dedicated USB 4:4:4 10-bit 60 Hz encoder tuning (K-040, P-068)
+
+**Owner** (P-068): "oke buka dan terapkan kandidat patch".
+
+**Problem** (K-040, R-027, R-029): on the dedicated USB-C HEVC 4:4:4 10-bit 2732×2048 60 Hz 200 Mbps lane (which drains every frame synchronously via `VTCompressionSessionCompleteFrames`), `RealTime = true` with `ExpectedFrameRate = 120` caused VideoToolbox submit→callback time to climb above the 16.67 ms budget (up to 23.56 ms), causing live frame replacements and glass hitches.
+
+**Change** (`Shared/HostCore/EncoderRateLimits.swift`, `macOSHost/Host/VideoEncoder.swift`, `Tests/Unit/WDHostCoreTests/EncoderRateLimitsTests.swift`):
+- Added pure gate `EncoderRateLimits.useUnpaced444USB60Lane(tenBit:wifi:fps:width:height:bitrateMbps:)` in `WDHostCore` with unit tests, intentionally scoped to the exact hardware-verified USB-C 2732×2048 10-bit 60 Hz 200 Mbps envelope (R-030/R-031) until other sizes, orientations, or presets are measured.
+- Wired `unpaced444USB60` into `VideoEncoder.makeLane` (macOS 15+, dedicated `.c444` lane only; hybrid still lane unchanged):
+  - `kVTCompressionPropertyKey_RealTime = false`
+  - `kVTCompressionPropertyKey_ExpectedFrameRate = c.fps` (60)
+  - `kVTCompressionPropertyKey_SpatialAdaptiveQPLevel = kVTQPModulationLevel_Disable`
+
+**Verification:**
+- **Physical ABBA (R-031):** Mac mini + iPad Air 13" (M2), USB-C 10 Gb/s, 4×40 s ABBA (`A1`, `B1`, `B2`, `A2`), thermal nominal:
+  - Strong signals: encode max dropped from **22.0–23.56 ms (A)** to **11.97 ms (B)**; glass hitches dropped **−65%** (**101/48 in A** vs **33/19 in B**); glass fps **57.47–58.60 (A)** vs **58.98–59.37 (B)**.
+  - Indicative metrics: 75 replaced frames in A all occurred in `A1` (`A2` = 0, `B1`/`B2` = 0); E2E p50/p95/p99 **53.40/70.69/80.07 ms (A)** vs **47.57/63.08/64.84 ms (B)** is indicative only because the delta sits near run-A's ~5 ms clock-offset spread (n = 63–87 matched frames/run).
+  - Evidence: `docs/evidence/performance-2026-12-19/iteration2/physical-abba-2026-12-21/RESULT.md`.
+- **Image quality A vs B with Spatial AQ disabled (30 scrolling frames @ 2732×2048 HEVC Main 4:4:4 10-bit 200 Mbps, VideoToolbox encode→decode):**
+  - Fine colored text (10–14 pt dark/light + 1 px hairlines): **B** beat **A** on every metric — Y-PSNR **50.39 vs 48.19 dB (+2.20 dB)**, RGB-PSNR **46.98 vs 44.95 dB (+2.03 dB)**, mean SSIM **0.99825 vs 0.99746**, worst 8×8 tile SSIM **0.87029 vs 0.67887** (no text softening; `EFR=60` gives the encoder the true 60 Hz per-frame bit budget instead of halving it via `EFR=120`).
+  - Smooth dark/warm gradients + moving radial glow: **B** beat **A** — Y-PSNR **55.21 vs 54.31 dB (+0.90 dB)**, RGB-PSNR **53.08 vs 52.21 dB (+0.87 dB)**, mean SSIM **0.99518 vs 0.99474**, worst 8×8 tile SSIM **0.94381 vs 0.85233** (no banding regression).
+
+## CHANGE ID: P1-341 — Interactive macOS Display Arrangement canvas and Mirror Main Display toggle (K-067, P-070)
+
+**Owner:** "oke buatkan dengan opsi 1" / "oh iya sama tambahkan toggle untuk mirroring" (P-070).
+
+**Change:**
+- `Shared/HostCore/DisplayPosition.swift`: added `DisplayPlacement` (`edge` + normalized `alignment` in `0...1`) with flush-edge `origin(for:relativeTo:)`, live drag `snap(proposedOrigin:displaySize:relativeTo:centerDetent:)` preserving ≥ 120 pt shared-edge crossing overlap and a gentle center detent, and `infer(displayBounds:relativeTo:)`.
+- `macOSHost/Host/VirtualDisplayController.swift`, `HostController.swift`, `HostFleet.swift`, `StatusPanel.swift`, `main.swift`: wired `DisplayPlacement` (persisted per iPad alongside legacy `displayPositions`), live display point geometry (`mainDisplaySize`/`virtualDisplaySize`), and opt-in `Mirror Main Display` with `Optimize Mirror Scaling for` (`Mac` | `iPad`, P-070): uses separate CoreGraphics transactions when switching mirror direction, restores the Mac display to `(0, 0)` on unmirror/`destroy()`, and stays disabled on headless single-screen Macs.
+- `macOSHost/Host/SettingsWindow.swift`: replaced the 4-way segmented control in Settings › Display with `DisplayArrangementView` (interactive Mac + draggable iPad canvas with top menu bar cue, consistent corner-safe scale, locked offset during drag, stacked mirror preview, center alignment guide, one-click `Center` button, VoiceOver adjustable action + hint) and the `Mirror Main Display` + `Optimize Mirror Scaling for` controls.
+- `Tests/Unit/WDHostCoreTests/DisplayPlacementTests.swift`: 5 unit tests covering legacy centered parity, flush edge snapping without overlap, center detent, `infer` round-trip across all four edges, non-finite/negative geometry safety, and `Codable` alignment clamping.
+
+**Verified:**
+- `swift build --product WiredDisplayHost`: 0 errors, 0 warnings.
+- `swift test`: all unit tests pass (including 4/4 `DisplayPlacementTests`).
+- Better Design review (`get-ui-principle`, `get-ux-principle`, `get-review-rules`, `check-comprehension`): PASS (0 critical/serious findings).
+- **Not yet verified on device:** interactive drag & Mirror toggle on live `/Applications/WiredDisplayHost.app` (held until owner requests rebuild/install).
+
+## CHANGE ID: P1-342 — Interactive Acoustic Placement canvas with real Mac & iPad hardware icons (K-068)
+
+**Owner:** "untuk accoustic placement apa bisa menggunakan ui yang sama dengan arrange display? dengan menggunakan icon atau ilustrasi sesuai detected devicenya? (imac, mac mini, macbook, mac studio)" / "untuk mac nya sendiri apa bisa menggunakan real device gitu?" / "untuk ipadnya bisa pake real device icon juga kah?".
+
+**Change:**
+- `Shared/HostCore/AcousticStage.swift`: added `MacHardwareFamily` (`iMac`, `macBook`, `macMini`, `macStudio`, `macPro`) with `detect(modelIdentifier:)`, `displayName`, and `sfSymbol`.
+- `macOSHost/Host/HostController.swift`, `macOSHost/Host/main.swift`, `macOSHost/Host/SettingsWindow.swift`: plumbed the connected iPad's `productType` (from `lockdownd`, e.g. `iPad14,10`) into `SessionStatus`, `PanelSnapshot`, and `AcousticPlacementMap`.
+- `macOSHost/Host/StatusPanel.swift`: redesigned `AcousticPlacementMap` (Settings › Audio) to share the interactive desk-stage layout of `DisplayArrangementView`, rendering real macOS CoreTypes hardware icons via `UTType(tag:tagClass: "com.apple.device-model-code")` (`NSWorkspace.shared.icon(for:)`) for both the detected Mac (`hw.model`, fallback `NSImage.computerName`) and the connected iPad (`iPadProductType`, fallback `com.apple.ipad`), with draggable/clickable placement slots, acoustic role badges (`Left (L)`, `Right (R)`, `Wide Stereo`, `Bass-Mid`, `Warm Depth`, `L+R`), `accessibilityReduceMotion` support, and VoiceOver adjustable actions.
+- `Tests/Unit/WDHostCoreTests/AcousticStageTests.swift`: added `testMacHardwareFamilyDetection`.
+
+**Verified:**
+- `swift build --product WiredDisplayHost`: 0 errors, 0 warnings.
+- `swift test --filter AcousticStageTests`: all tests pass.
+- Better Design review (`get-ui-principle`, `check-comprehension`): PASS.
+
+## CHANGE ID: P1-343 — iPad presentation pacing, 1:1 fast-path Metal shader, and USB loopback ACK tuning (K-072)
+
+**Problem (R-035, R-037):** after `P1-339` resolved Mac-side encode stalls (`7.1 ms` p50), 37,950-frame `DevTrace` analysis (`5640eddb3e22e7b6`) showed 84% of motion hitches (424/505) and 100% of `replaced_before_shown` drops (133/133, all with `g1` already completed) came from CoreAnimation vsync slip/coalescing under unpaced `commands.present(drawable)`, while 13.5% (68/505) came from USB transit spikes (28–82 ms) and the monolithic `fmain` shader spent `3.91 ms` GPU time even in steady-state 1:1 native Retina mode.
+
+**Change:**
+- `iPadOSClient/WiredDisplayClient/Sources/ClientSession.swift`: enabled `options.disableAckStretching = true` on the USB loopback `NWListener` (matching `wifiListener`) so loopback TCP ACKs do not stretch multi-segment 50–65 KB video frames.
+- `iPadOSClient/WiredDisplayClient/Sources/MetalVideoRenderer.swift`:
+  - Added dedicated `fmainFast` 1:1 fragment pipeline (`fastPipeline`, A/B switch `WDFastShader=off` / `--disable-fast-shader`) for steady-state native-Retina frames (`lens == nil && sampleMode == 1 && textStrength == 0`), keeping bit-identical BT.709 YCbCr→RGB and `smoothGradients` micro-deband + TPDF IGN dither while removing lens/upscale/sharpen register pressure.
+  - Added `commands.present(drawable, afterMinimumDuration: presentMinimumDuration(refreshHz:))` (`0.78 / refreshHz` ≈ `13.0 ms` at 60 Hz, `6.5 ms` at 120 Hz; A/B switch `WDPresentPacing=off` / `--disable-present-pacing`), preventing CoreAnimation from collapsing consecutive rendered drawables into the same vsync slot.
+
+**Verification (on-device DevTrace A/B on iPad Air 13" M2, USB-C 10 Gb/s, 2732×2048 4:4:4 10-bit 60 Hz UFO test, R-038 & R-039):**
+- **Pilihan A (all 3 ON, session `324bbfed3e6dd8c5`, 7.5 min, 25,508 frames, 57 fps UFO):** motion hitch rate **0.235%** (`0.16/s`, 58 hitches vs 505 / 1.33% in `5640eddb3e22e7b6`), USB transit spikes >5 ms **4** (down from 68; max **27.9 ms** vs 82.4 ms), control RTT max **4.16 ms** (vs 21.22 ms), GPU `g0→g1` p50 **3.42 ms** (down from 3.91 ms, −12.3%), `submit→glass` p50 **28.89 ms**, `replaced_before_shown` **0.32%** (82).
+- **Pilihan B (USB + `fmainFast` ON, pacing OFF, session `192720855303aeca`, 5.9 min, 18,161 frames, 52 fps UFO):** motion hitch rate **0.480%** (`0.35/s`, 84 hitches), USB spikes **4** (max 17.7 ms), control RTT max **2.25 ms**, GPU `g0→g1` p50 **3.59 ms**, `submit→glass` p50 **31.49 ms**, `replaced_before_shown` **0.56%** (101).
+- Under matched continuous 60 Hz UFO motion, Pilihan A beat Pilihan B on every metric (−51% motion hitch rate, −43% `replaced_before_shown`, −2.60 ms `submit→glass` p50).
+- `xcodebuild` Release (`generic/platform=iOS`) and physical iPad install (`scripts/install-ipad-app.sh`): **BUILD SUCCEEDED**.
+
+## CHANGE ID: P1-340 — AudioDriverKit Stage B2: packaging hard-fail gates and docs consistency (K-010 M4/M5)
+
+**Owner:** "oh oke bisa dimulai k-010nya" / "k-008 merge. dan commit".
+
+**Change:**
+- **M4 (`scripts/build-host-app.sh`, `scripts/build-dmg.sh`):** when `WD_AUDIO_DEXT=1`, both scripts now hard-fail (exit non-zero) if the host signing profile, AudioDriverKit provisioning profile, or embedded `app.wireddisplay.host.audio.dext` bundle is missing. `build-dmg.sh` also verifies `arm64`-only binaries (`lipo -archs`), `LSMinimumSystemVersion = 14.0`, and `codesign --verify --strict --deep` on both the `.dext` and `.app` bundles.
+- **M4 test (`Tests/Scripts/test_audio_dext_packaging.py`):** unit tests verify `build-audio-dext.sh` fails on a missing profile and that `build-host-app.sh`/`build-dmg.sh` enforce the M4 gates.
+- **M5 (`scripts/build-dmg.sh`, `docs/share/PANDUAN-INSTALASI.txt`, `docs/COMPATIBILITY.md`):** aligned EN/ID audio uninstall guidance (Settings › Audio deactivates only AudioDriverKit without touching Camera or Touch ID; moving `WiredDisplayHost.app` to Trash deactivates all bundled system extensions—both AudioDriverKit and Camera—without touching Touch ID) and separated minimum app macOS 14 support from the current AudioDriverKit test coverage (macOS 14, standard non-admin accounts, and MDM remain on the standard HAL driver until tested).
+
+**Verified:**
+- `python3 -m unittest discover -s Tests/Scripts`: 35 passed, 0 failed.
+- `python3 scripts/check-product-facts.py`: 0 errors, 0 warnings.
+- Staged `INSTALL_DIR=/tmp/... WD_AUDIO_DEXT=1 ./scripts/build-host-app.sh`, local candidate DMG (`WD_AUDIO_DEXT=1`), and runtime failure matrix M6.1/M6.2/M6.3 all PASS (evidence in `docs/evidence/team/tasks/K-010/stage-b-verification.md`).
+
+## CHANGE ID: P1-344 — Expand dedicated USB 4:4:4 60 Hz encoder tuning to Portrait, More/Most Space, and all iPad sizes (K-075)
+
+**Owner:** "ya perlu lindungi ultra di portrait / morespace dan ipad ukuran lainnya".
+
+**Change:**
+- `Shared/HostCore/EncoderRateLimits.swift`, `macOSHost/Host/VideoEncoder.swift`: widened `EncoderRateLimits.useUnpaced444USB60Lane` from `2732×2048 @ 200 Mbps` only to all valid dimensions (`width > 0 && height > 0`) and USB bitrates `>= 80 Mbps` on dedicated 10-bit USB-C 60 Hz `.c444` lanes (covering Portrait, More/Most Space, Larger, iPad 11"/mini, and USB 2.0 80 Mbps while keeping Wi-Fi, 8-bit, 120 Hz, and low bitrates `< 80 Mbps` unchanged).
+- `Tests/Unit/WDHostCoreTests/EncoderRateLimitsTests.swift`: expanded `testUnpaced444USB60LaneGate` to cover Portrait, iPad 11" (110 Mbps), iPad mini (80 Mbps), invalid dimensions, and `< 80 Mbps`.
+
+**Verified:**
+- `swift test --filter EncoderRateLimitsTests`: 9/9 passed, 0 failures.
+- Multi-profile VideoToolbox hardware PSNR/SSIM A vs B (`R-042`, 15 scrolling frames HEVC Main 4:4:4 10-bit):
+  - Portrait `2048×2732 @ 200 Mbps`: fine text **+11.47 dB** Y-PSNR (worst tile SSIM **0.974 vs 0.810**); gradients **+2.06 dB**.
+  - iPad 11" `2388×1668 @ 110 Mbps`: fine text **+11.99 dB** Y-PSNR (worst tile SSIM **0.960 vs 0.473**); gradients **+0.78 dB**.
+  - USB-2 `2732×2048 @ 80 Mbps`: fine text **+10.28 dB** Y-PSNR (worst tile SSIM **0.865 vs 0.337**); gradients **+0.69 dB**.
+
+## CHANGE ID: P1-345 — Isolate audio driver state, restore Hello codec flags and bound transport test waits
+
+- CR-014 checks a missing audio driver with the iPad output selected and the other conditions enabled.
+- CR-016 restores the Hello codec round-trip test in WDSessionTests, independent of Android discovery.
+- CR-017 uses one three-second deadline per batch of socket events and reports the first timeout.
+
+## CHANGE ID: P1-346 — Publish scan reads every file, file name and the commit message (T-003, CL-018)
+
+**Owner:** "Ya, mulai T-003".
+
+**Change:**
+- `scripts/scan-public-tree.sh` (new): scans a git tree (or a directory, such as a mounted DMG) for the identifier list. It reads every path name, every blob byte for byte whatever its type, the same bytes with NUL removed (UTF-16 text in `.strings`, plists and `Assets.car`), the deflated `zTXt`/`iTXt` text chunks of PNG files, and the commit message. Archives it cannot read (`zip`, `gz`, `dmg`, `pkg`, …) fail the scan instead of passing unread.
+- `scripts/publish-public.sh`: uses it instead of `git grep` plus a PNG/JPG/ICNS-only byte scan. Before, the 3 `.webp` files and `Assets.car` in the public tree, file names and the commit message were never scanned.
+- `Tests/Scripts/test_scan_public_tree.py` (new): 13 fixture tests in a throwaway repository with a fake identifier (text, `.webp`/`.car` binary, UTF-16, PNG `zTXt` and `iTXt`, file name, archive, commit message, allowed term, directory mode).
+
+**Verified:** 13/13 tests pass. A dry scan of the public tree of `8da15f2` (main minus `docs/evidence` and `AndroidClient`) with the real list from `LOCAL-HANDOVER.md` is clean (exit 0, 5 s). Nothing was pushed.
+
+## CHANGE ID: P1-347 — Files from the iPad are marked as downloaded before any byte; Bonjour stops broadcasting the key fingerprint (T-003, CL-003, CL-005)
+
+**Owner:** "Ya, mulai T-003".
+
+**Change:**
+- CL-003, `Shared/Session/FileTransferSupport.swift`, `macOSHost/Host/HostController.swift`: the quarantine mark is set when the file is created, before the first chunk is written. If it cannot be set, the transfer is refused, the empty file removed and the iPad told why. At the end the mark is checked again; a file that lost it is removed instead of being reported as saved. Before, a failed mark was only logged and the file was still reported as "Saved".
+- CL-005, `Shared/Session/BonjourIdentityTag.swift` (new), `Shared/Transport/BonjourDiscovery.swift`, `Shared/HostCore/DeviceClaimFilter.swift`, `macOSHost/Host/HostController.swift`, `iPadOSClient/.../ClientSession.swift`: the iPad's Bonjour record (version 2) no longer carries the first 16 hex characters of its identity-key fingerprint, which let any device on the network follow the iPad. It carries a random nonce `n` and `t = SHA-256("WiredDisplay Bonjour v2" ‖ identity key ‖ nonce)` (8 bytes, hex), with a new nonce every 15 minutes and at each start. A Mac recognises an iPad another controller already serves by matching `t` against the identity keys of its paired iPads. Version 1 records (`id`) are still read.
+- Tests: `FileQuarantineTests` (3), `BonjourIdentityTagTests` (4), `DeviceClaimTagTests` (3).
+
+**Verified:** `swift test` all pass; iPad `xcodebuild` Debug `generic/platform=iOS`: BUILD SUCCEEDED. **Not run:** a real transfer from the iPad and Bonjour discovery on Wi-Fi (devices are with lead).
+
+**Remaining risk:** a device that connects and completes the handshake still learns the key; the tag only stops passive tracking.
+
+## CHANGE ID: P1-348 — Only the host may use the hidden audio devices; one owner for the virtual camera sink (T-003, CL-020, CL-021)
+
+**Owner:** "Ya, mulai T-003".
+
+**Change:**
+- CL-020, `MacVirtualDevices/AudioDriver/WDAudioClientPolicy.h` (new), `WiredDisplayAudio.c`: `AddDeviceClient` records each client of the hidden "iPad Speaker Tap" and "iPad Microphone Feed" with whether coreaudiod reports the host's bundle ID for it; `StartIO` and `StopIO` refuse any other client (`kAudioHardwareIllegalOperationError`). Before, any process could open them by UID to record what apps play to the iPad or to feed a fake microphone signal; "hidden" only kept them out of menus. A full client table refuses newcomers and never evicts the host.
+- `scripts/build-audio-driver.sh`: writes `WDHostBundleIdentifiers` (the default host ID plus `WD_AUDIO_HOST_BUNDLE_ID`) into the driver's Info.plist. `scripts/build-host-app.sh` passes the bundle ID from the host provisioning profile and stops if the host and driver IDs differ. Also fixes the ad-hoc signing path of `build-audio-driver.sh` and `build-pam-modules.sh` (an empty array under `set -u` on bash 3.2).
+- CL-021, `Shared/HostCore/CameraSinkPolicy.swift` (new, also compiled into the camera extension), `MacVirtualDevices/CameraExtension/WiredDisplayCameraExtension.swift`, `scripts/build-camera-extension.sh`: the sink refuses a client whose code signature names another app, and a second client while one owns it; a client's disconnect or stop frees it. Before, the newest client replaced the host's feed and either client's stop ended it.
+- Tests: `AudioClientPolicyTests` (6), `CameraSinkPolicyTests` (5).
+
+**Verified:** `swift test` all pass; driver built with a test bundle ID (Info.plist lists both IDs); camera extension compiled with `swiftc` as the script does. **Not run:** coreaudiod and the camera extension on the Mac (lead holds the devices; installing the driver needs sudo).
+
+**Remaining risk:** coreaudiod takes the bundle ID from the client, and a process that is not sandboxed can claim any; recording the tap still needs microphone permission. The camera extension cannot see the host's signing ID, so an unsigned process can still become the sink while the host is not streaming. The AudioDriverKit dext (K-010) is not restricted yet.
+
+## CHANGE ID: P1-349 — Touch ID / Face ID: checked modules and key source, verified approval text and caller label (T-003, CL-006, CL-007, CL-008, CL-009, CL-012)
+
+**Owner:** "Ya, mulai T-003".
+
+**Change:**
+- CL-007, `scripts/verify-auth-modules.sh` (new), `scripts/install-pam.sh`, `scripts/build-host-app.sh`: the installer copies the modules into a folder only root can write, checks them there (valid signatures; with `--prebuilt` from the app, the carrying app's signature must be valid and the modules signed by the same team; `--team TEAMID` for modules elsewhere; ad-hoc only for modules root just built from source), and installs those copies. Before, modules from `--prebuilt DIR` were installed as root unchecked.
+- CL-006, `scripts/install-pam.sh`: the key cache is refused when it or its folder is a link, belongs to someone else, can be written by others, or is over 256 bytes. `--yes` installs a new key only with `--expect-fingerprint` matching it.
+- CL-008, `Shared/Session/BiometricPrompt.swift` (new), `iPadOSClient/.../BiometricAuthKey.swift`: the Face ID / Touch ID text starts with what the signature approves (service and user name), and the Mac's description follows as "Mac says: …", cleaned of control and direction characters and cut to 80 characters. Before, the Mac's text was the whole prompt.
+- CL-009, `MacVirtualDevices/AuthPlugin/WDAdminReason.h` (new), `WiredDisplayAuth.c`: hints are read from authd's immutable copy first (an earlier mechanism can change the ordinary ones), including `client-uid` for the daemon check. The admin text leads with the right and shows an app outside the system and Applications folders with its folder ("Downloads/Installer").
+- CL-012, `Shared/HostCore/AuthCallerClassifier.swift`: names match whole path components, not substrings. "Terminal" (a person typed it) is given only when the app bundle has a valid Apple or Developer ID signature; any other caller gets its executable name.
+- Tests: `Tests/Scripts/test_verify_auth_modules.py` (11), `BiometricPromptTests` (5), `AdminReasonTests` (4), `AuthCallerClassifierTests` (+3).
+
+**Verified:** `swift test` 498 tests, 0 failures; 6 script test files pass; modules built ad hoc pass `verify-auth-modules.sh --allow-adhoc`; iPad build succeeded. **Not run:** `sudo install-pam.sh` (system change, the owner runs sudo), the admin dialog and Lock Screen on the Mac, Face ID text on the iPad.
+
+**Remaining risk:** the iPad key still comes from the user's cache; the user's comparison with the fingerprint on the iPad is the check. AI agent labels are still name-based (they only add caution).
+
+## CHANGE ID: P1-350 — Clear the iPad frame cache on disconnect and preserve frame order during encoder retries
+
+- CR-006: The renderer takes a pending frame and updates the lens replay cache under the same lock. Clearing the image removes both frames.
+- CR-008: The host rejects stale submissions and late GPU conversions. A pending keyframe request moves to the retained frame or is scheduled again.
+- Five renderer cache tests and six encoder queue tests cover flush, session changes, replay and out-of-order completion.
+
+## CHANGE ID: P1-352 — Prepare WiredDisplay 0.5.20 (build 37) for local release checks
+
+- Freeze the feature set at P1-350. The Mac and iPad share build 37 because the previous TestFlight build used 36.
+- Update both What's New lists and the English and Indonesian installation guide.
+- Local preparation only. No public release, upload or deployment.
+- Use INSTALLATION-GUIDE.txt for both the downloadable guide and the copy in the DMG Extras folder.
+
+## CHANGE ID: P1-353 — Expand dedicated USB 4:4:4 10-bit unpaced encoder gate to 120 Hz ProMotion (K-092, P-081, Discussion #5)
+
+**Owner (P-081):** "oke perluas uji & gate".
+
+**Problem (R-049, Discussion #5):** `EncoderRateLimits.useUnpaced444USB60Lane` (P1-339 / P1-344) only matched `fps == 60`, leaving 120 Hz ProMotion iPads (e.g. iPad Pro M4 13" `2752×2064 @ 160 Mbps`) on `RealTime = true` with default Spatial AQ on the dedicated `.c444` sync-drain lane.
+
+**Change:**
+- `Shared/HostCore/EncoderRateLimits.swift`: renamed `useUnpaced444USB60Lane` to `useUnpaced444USBLane` and widened the refresh-rate condition from `fps == 60` to `fps >= 60` (keeping `tenBit && !wifi && width > 0 && height > 0 && bitrateMbps >= 80`); extended `maxInFlightEncode(isFull444:fps:)` and `shouldPipelineHEVC(sinceLastSubmitNanos:isFull444:fps:)` so dedicated 4:4:4 at `> 60 Hz` (120 Hz ProMotion) pipelines up to depth 2 during continuous motion (`< 25 ms` frame gap) while keeping `<= 60 Hz` at depth 1 with per-frame synchronous `CompleteFrames`.
+- `macOSHost/Host/VideoEncoder.swift`: wired the dedicated `.c444` lane to `useUnpaced444USBLane` (`RealTime = false`, `ExpectedFrameRate = c.fps`, `SpatialAdaptiveQPLevel = Disable` on macOS 15+), passed `fps` into `maxInFlightEncode` / `shouldPipelineHEVC`, and logged `depth <N>` in `encoder ready:`.
+- `Tests/Unit/WDHostCoreTests/EncoderRateLimitsTests.swift`: renamed and expanded `testUnpaced444USBLaneGate` (120 Hz iPad Pro 13"/11" at 110/160/200 Mbps and negative cases) and updated `testAdaptiveMotionPipeliningDecision` to assert depth 1 at 60 Hz and depth 2 at 120 Hz for full 4:4:4.
+- `Shared/Session/DevMetrics.swift`, `Shared/Session/DevTrace.swift`, `scripts/build-host-app.sh`, `scripts/build-dmg.sh`: added opt-in `WD_TELEMETRY_DEFAULT=1` build flag (`WDDevMetricsDefault = true` in `Info.plist`, off in normal releases and unit tests, overridable via `WDDevMetrics = NO`), optional `DMG_SUFFIX`, and `DevTrace.flushNow()` / `metricsFileURL` / `traceFolderURL` helpers.
+- `macOSHost/Host/PerformanceReportExporter.swift` (new), `macOSHost/Host/SettingsWindow.swift`, `macOSHost/Host/StatusPanel.swift`, `macOSHost/Host/main.swift`: added **Share Report…** button in Settings › Overview › Diagnostics & Setup that flushes and exports a sanitized `.zip` archive (`summary.txt` + up to 8 MB tail of `WiredDisplayHost.metrics.jsonl` + latest 2 `DevTrace` parts, no pixels/window titles/PII) and reveals it in Finder.
+
+**Verified:**
+- `swift build --product WiredDisplayHost`: 0 errors, 0 warnings.
+- `swift test`: all unit tests passed, 0 failures (including 9/9 `EncoderRateLimitsTests` and 10/10 `DevMetricsTests`).
+- Multi-profile 120 Hz VideoToolbox hardware A/B (`RT=0, AQ=off` vs `RT=1, AQ=default`, 20 scrolling frames HEVC Main 4:4:4 10-bit, `PrioritizeEncodingSpeedOverQuality=true`, sync `CompleteFrames`, `R-051`):
+  - iPad Pro M4 13" `2752×2064 @ 120 Hz, 160 Mbps`: fine text **+0.99 dB** Y-PSNR (`39.20` vs `38.21 dB`), encode p50 **9.31 vs 10.73 ms (−13.2%)**, max **22.80 vs 47.07 ms**; gradients **+0.23 dB** Y-PSNR, encode p50 **8.88 vs 10.11 ms (−12.2%)**.
+  - iPad Pro M4 13" `2752×2064 @ 120 Hz, 200 Mbps`: fine text **+0.97 dB** Y-PSNR, encode p50 **9.63 vs 10.72 ms (−10.2%)**; gradients **+0.24 dB** Y-PSNR, encode p50 **8.77 vs 9.77 ms (−10.2%)**.
+  - iPad Pro M4 13" `2752×2064 @ 120 Hz, 110 Mbps` (USB 2.0): fine text **+0.71 dB** Y-PSNR (worst tile SSIM `0.543` vs `0.411`), encode p50 **9.45 vs 10.36 ms (−8.8%)**; gradients **+0.16 dB** Y-PSNR, encode p50 **9.08 vs 9.75 ms (−6.9%)**.
+  - iPad Pro M4 11" `2420×1668 @ 120 Hz, 160 Mbps`: fine text **+1.02 dB** Y-PSNR (worst tile SSIM `0.802` vs `0.689`), encode p50 **7.11 vs 7.78 ms (−8.6%)**; gradients **+0.27 dB** Y-PSNR, encode p50 **6.97 vs 7.68 ms (−9.2%)**.
+- Depth A/B hardware benchmark (`2752×2064` 4:4:4 10-bit @ 160 Mbps, 120 Hz, 60 frames): `depth=1 RT=1` **78.4 fps** (p50 11.09 ms) → `depth=1 RT=0` **93.2 fps** (p50 10.59 ms) → `depth=2 RT=0` **133.9 fps** (p50 14.11 ms, +44% throughput, +3.52 ms p50) vs `depth=3 RT=0` **136.1 fps** (p50 20.90 ms).
+- Live device verification on owner's Mac + iPad Air 13" M2 (`--force-refresh 120`, 27,650 frames, 12.1 min, session `178434637e2245b6`, Ultra 4:4:4 10-bit 200 Mbps, `depth=2`): encode p50 **6.92 ms** / p95 **7.09 ms**, `capture→sendQueue` p50 **8.71 ms** / p95 **9.37 ms**, **0** host drops, **7** replaced (`0.025%`), iPad decode p50 **4.68 ms**, E2E `capture→glass` p50 **47.49 ms** / p95 **54.11 ms**.
+- External hardware verification (`R-052`, Discussion #5, MacBook Pro M1 Max + iPad Pro M4 13"): notarized test DMG (`WiredDisplay-0.5.20-120hz-telemetry.dmg`) confirmed **120 FPS @ 120 Hz** on TestUFO immediately upon install.

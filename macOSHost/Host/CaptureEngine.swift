@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+import WDSession
 
 /// Captures one display with ScreenCaptureKit and hands complete frames to
 /// `onFrame` on a private serial queue. Requires the Screen Recording
@@ -140,6 +141,9 @@ final class CaptureEngine: @unchecked Sendable {
         private var reportStart = ProcessInfo.processInfo.systemUptime
         private var mismatchSince: TimeInterval?
         private var boundsCheckCounter = 0
+        /// DevTrace: frames per ScreenCaptureKit status other than complete, per second.
+        private var statusCounts = [Int](repeating: 0, count: 8)
+        private var statusWindowStart: UInt64 = 0
         private var cachedExpectedBounds: CGRect = .zero
 
         init(displayID: CGDirectDisplayID,
@@ -152,15 +156,35 @@ final class CaptureEngine: @unchecked Sendable {
             self.onStop = onStop
         }
 
+        /// Writes `sck_status` once a second when any frame was not complete.
+        private func flushStatusCounts(_ trace: DevTrace) {
+            let now = DevMetrics.now()
+            if statusWindowStart == 0 { statusWindowStart = now }
+            guard now &- statusWindowStart >= 1_000_000_000 else { return }
+            statusWindowStart = now
+            guard statusCounts.contains(where: { $0 > 0 }) else { return }
+            let names = ["complete", "idle", "blank", "suspended", "started", "stopped"]
+            var fields: [String: Any] = [:]
+            for (raw, count) in statusCounts.enumerated() where count > 0 {
+                fields[raw < names.count ? names[raw] : "status_\(raw)"] = count
+            }
+            for i in statusCounts.indices { statusCounts[i] = 0 }
+            trace.event("sck_status", fields: fields)
+        }
+
         func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
             let deliveredAt = CMClockGetTime(CMClockGetHostTimeClock())
-            guard type == .screen, sampleBuffer.isValid, let pixelBuffer = sampleBuffer.imageBuffer else { return }
+            guard type == .screen, sampleBuffer.isValid else { return }
             let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]])?.first
+            let trace = DevTrace.shared
+            if let trace { flushStatusCounts(trace) }
             // Only complete frames carry new pixels; idle/blank/suspended do not.
             if let rawStatus = info?[.status] as? Int, SCFrameStatus(rawValue: rawStatus) != .complete {
+                if trace != nil, rawStatus >= 0, rawStatus < statusCounts.count { statusCounts[rawStatus] += 1 }
                 return
             }
+            guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
             // Guard against ScreenCaptureKit silently binding to the wrong display after wake/reconfig.
             // Throttle CGDisplayBounds IPC to every 15 frames (~0.25 s) since mismatch timeout is 1.5 s.
             if let rectDict = info?[.screenRect] as? NSDictionary,

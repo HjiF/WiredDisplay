@@ -74,3 +74,14 @@ public enum SetupAssistantLaunch {
         seenVersion < currentVersion && !readiness.everythingReady
     }
 }
+
+/// What opening the app shows while it is already running. The host has no Dock
+/// icon, and macOS can hide its menu bar icon (a full menu bar, the notch, or
+/// System Settings › Menu Bar), so opening it again must always show a window.
+public enum AppReopen {
+    public enum Destination: Sendable, Equatable { case settings, setupAssistant }
+
+    public static func destination(setupAssistantOpen: Bool) -> Destination {
+        setupAssistantOpen ? .setupAssistant : .settings
+    }
+}

@@ -27,6 +27,7 @@
 #include <sys/un.h>
 #include <os/log.h>
 #include "../PamModule/wd_auth_common.h"
+#include "WDAdminReason.h"
 
 /// Admin requests give up after this long without an iPad answer, so macOS can show its own dialog.
 #define WD_ADMIN_TIMEOUT_SEC 60
@@ -277,23 +278,32 @@ static long long probe_hints(WDMechanism *m) {
     return flags;
 }
 
+/// Reads a hint, preferring authd's immutable copy: a mechanism that runs earlier in the rule can
+/// change the ordinary hints, not the immutable ones (CL-009). Older authd without immutable hints
+/// falls back to the ordinary value.
+static OSStatus hint_value(WDMechanism *m, const char *key, const AuthorizationValue **val) {
+    const AuthorizationCallbacks *cb = m->plugin->callbacks;
+    if (cb->version >= 2 && cb->GetImmutableHintValue) {
+        OSStatus st = cb->GetImmutableHintValue(m->engine, key, val);
+        if (st == errAuthorizationSuccess && *val && (*val)->data) return st;
+    }
+    *val = NULL;
+    return cb->GetHintValue(m->engine, key, val);
+}
+
 /// True when the text hint `key` is exactly `text`.
 static int hint_is(WDMechanism *m, const char *key, const char *text) {
     const AuthorizationValue *val = NULL;
     size_t len = strlen(text);
-    return m->plugin->callbacks->GetHintValue(m->engine, key, &val) == errAuthorizationSuccess &&
+    return hint_value(m, key, &val) == errAuthorizationSuccess &&
            val && val->data && val->length >= len && memcmp(val->data, text, len) == 0 &&
            (val->length == len || ((const char *)val->data)[len] == '\0');
 }
 
 /// Reads a 4-byte or 8-byte unsigned integer hint from authd.
 static int hint_u32(WDMechanism *m, const char *key, uint32_t *out) {
-    const AuthorizationCallbacks *cb = m->plugin->callbacks;
     const AuthorizationValue *val = NULL;
-    OSStatus st = cb->GetHintValue(m->engine, key, &val);
-    if ((st != errAuthorizationSuccess || !val || !val->data) && cb->version >= 2 && cb->GetImmutableHintValue) {
-        st = cb->GetImmutableHintValue(m->engine, key, &val);
-    }
+    OSStatus st = hint_value(m, key, &val);
     if (st != errAuthorizationSuccess || !val || !val->data) return 0;
     if (val->length == 4) {
         uint32_t v = 0;
@@ -315,12 +325,8 @@ static int hint_u32(WDMechanism *m, const char *key, uint32_t *out) {
 static int hint_text(WDMechanism *m, const char *key, char *out, size_t out_size) {
     if (!out || out_size < 2) return 0;
     out[0] = '\0';
-    const AuthorizationCallbacks *cb = m->plugin->callbacks;
     const AuthorizationValue *val = NULL;
-    OSStatus st = cb->GetHintValue(m->engine, key, &val);
-    if ((st != errAuthorizationSuccess || !val || !val->data) && cb->version >= 2 && cb->GetImmutableHintValue) {
-        st = cb->GetImmutableHintValue(m->engine, key, &val);
-    }
+    OSStatus st = hint_value(m, key, &val);
     if (st != errAuthorizationSuccess || !val || !val->data || val->length == 0) return 0;
     const char *src = (const char *)val->data;
     size_t len = val->length;
@@ -336,34 +342,13 @@ static int hint_text(WDMechanism *m, const char *key, char *out, size_t out_size
     return 1;
 }
 
-/// Builds a concise, human-readable admin prompt reason including the requesting app and right
-/// from authd hints (e.g. "Installer: system.install.software (user)") instead of a generic label.
+/// The admin prompt text for the iPad, from authd's hints only (CL-009, WDAdminReason.h).
 static void format_admin_reason(WDMechanism *m, const char *username, char *out, size_t out_size) {
     char client_path[256] = {0};
     char right[96] = {0};
-    char app_name[64] = {0};
-
-    if (hint_text(m, "client-path", client_path, sizeof(client_path))) {
-        const char *slash = strrchr(client_path, '/');
-        const char *base = slash ? slash + 1 : client_path;
-        strlcpy(app_name, base, sizeof(app_name));
-        size_t alen = strlen(app_name);
-        if (alen > 4 && strcmp(app_name + alen - 4, ".app") == 0) {
-            app_name[alen - 4] = '\0';
-        } else if (alen > 6 && strcmp(app_name + alen - 6, ".appex") == 0) {
-            app_name[alen - 6] = '\0';
-        }
-    }
-    int has_right = hint_text(m, "authorize-right", right, sizeof(right));
-    if (app_name[0] != '\0' && has_right) {
-        snprintf(out, out_size, "%s: %s (%s)", app_name, right, username);
-    } else if (app_name[0] != '\0') {
-        snprintf(out, out_size, "%s: Admin Action (%s)", app_name, username);
-    } else if (has_right) {
-        snprintf(out, out_size, "Authorize %s (%s)", right, username);
-    } else {
-        snprintf(out, out_size, "Authorize Admin Action (%s)", username);
-    }
+    (void)hint_text(m, "client-path", client_path, sizeof(client_path));
+    (void)hint_text(m, "authorize-right", right, sizeof(right));
+    wd_format_admin_reason(client_path, right, username, out, out_size);
 }
 
 /// Give up so the next rule in `k-of-n: 1` (Apple's `use-login-window-ui` on Lock Screen, or

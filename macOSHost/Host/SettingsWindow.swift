@@ -309,6 +309,9 @@ struct SettingsWindowView: View {
     @State private var copiedSSHKey = false
     @State private var copiedSSHSock = false
     @State private var copiedDiagnostics = false
+    @State private var exportingReport = false
+    @State private var reportStatusText: String?
+    @State private var reportStatusIsError = false
     @State private var showAudioMigrationGuide = false
     @State private var showAudioDriverAdvanced = false
     @State private var showClassicDriverAdvanced = false
@@ -563,10 +566,39 @@ struct SettingsWindowView: View {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 10) {
                     SettingsRow(symbol: "stethoscope", title: "Diagnostics & Setup",
-                                subtitle: "Copy a sanitized health report or re-run the guided Setup Assistant.") {
+                                subtitle: "Share a sanitized performance report (.zip) with frame timing metrics, copy a quick summary, or re-run Setup Assistant.") {
                         EmptyView()
                     }
                     HStack(spacing: 8) {
+                        Button {
+                            exportingReport = true
+                            reportStatusText = nil
+                            reportStatusIsError = false
+                            model.actions.sharePerformanceReport { result in
+                                exportingReport = false
+                                switch result {
+                                case .success(let url?):
+                                    reportStatusText = "Saved \(url.lastPathComponent) — revealed in Finder"
+                                    reportStatusIsError = false
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                                        if reportStatusText?.contains(url.lastPathComponent) == true {
+                                            reportStatusText = nil
+                                        }
+                                    }
+                                case .success(nil):
+                                    break
+                                case .failure(let error):
+                                    reportStatusText = error.localizedDescription
+                                    reportStatusIsError = true
+                                }
+                            }
+                        } label: {
+                            Label(exportingReport ? "Exporting…" : "Share Report…", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(exportingReport)
+
                         Button(copiedDiagnostics ? "Copied" : "Copy Diagnostics") {
                             model.actions.copyDiagnostics()
                             copiedDiagnostics = true
@@ -574,11 +606,19 @@ struct SettingsWindowView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
+
                         Button("Setup Assistant…", action: model.actions.openSetupAssistant)
                             .buttonStyle(.bordered)
                             .controlSize(.regular)
                     }
                     .padding(.leading, 40)
+
+                    if let status = reportStatusText {
+                        Text(status)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(reportStatusIsError ? Color.red : Color.secondary)
+                            .padding(.leading, 40)
+                    }
                 }
             }
         }
@@ -654,22 +694,53 @@ struct SettingsWindowView: View {
                             isEnabled: s.canChangeDisplaySpace
                         )
                     }
-                    if s.isExtendedDisplay {
+                    if s.canMirrorMainDisplay {
                         SettingsDivider()
-                        SettingsRow(symbol: "rectangle.split.2x1", title: "Position Relative to Main Display",
-                                    subtitle: "Choose which edge of your Mac the cursor crosses to reach the iPad.") {
-                            Picker("Position Relative to Main Display", selection: Binding(
-                                get: { s.displayPosition ?? .right },
-                                set: { model.actions.setDisplayPosition($0) }
-                            )) {
-                                ForEach(DisplayPosition.allCases, id: \.self) { pos in
-                                    Text(pos.title).tag(pos)
+                        SettingsRow(symbol: "rectangle.on.rectangle", title: "Mirror Main Display",
+                                    subtitle: "Show the same picture on your Mac and iPad instead of extending.") {
+                            Toggle("Mirror Main Display", isOn: Binding(
+                                get: { s.isMirroringMainDisplay },
+                                set: { enabled in
+                                    model.snapshot.isMirroringMainDisplay = enabled
+                                    model.actions.setMirrorMainDisplay(enabled, s.mirrorOptimizeTarget)
                                 }
-                            }
-                            .pickerStyle(.segmented)
+                            ))
                             .labelsHidden()
-                            .frame(width: 240)
+                            .toggleStyle(.switch)
                         }
+                        if s.isMirroringMainDisplay {
+                            SettingsRow(symbol: "aspectratio", title: "Optimize Mirror Scaling for",
+                                        subtitle: "iPad fills the full 4:3 iPad screen; Mac keeps your main monitor's native ratio.") {
+                                Picker("Optimize Mirror Scaling for", selection: Binding(
+                                    get: { s.mirrorOptimizeTarget },
+                                    set: { target in
+                                        model.snapshot.mirrorOptimizeTarget = target
+                                        model.actions.setMirrorMainDisplay(true, target)
+                                    }
+                                )) {
+                                    ForEach(VirtualDisplayController.MirrorOptimize.allCases, id: \.self) { opt in
+                                        Text(opt.title).tag(opt)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 140)
+                            }
+                        }
+                    }
+                    if s.isExtendedDisplay || s.isMirroringMainDisplay {
+                        SettingsDivider()
+                        DisplayArrangementView(
+                            placement: s.displayPlacement ?? .centered(s.displayPosition ?? .right),
+                            mainSize: s.mainDisplaySize ?? CGSize(width: 2560, height: 1440),
+                            virtualSize: s.virtualDisplaySize ?? CGSize(width: 1366, height: 1024),
+                            isMirroring: s.isMirroringMainDisplay,
+                            onChange: { placement in
+                                model.snapshot.displayPlacement = placement
+                                model.snapshot.displayPosition = placement.edge
+                                model.actions.setDisplayPlacement(placement)
+                            }
+                        )
                     }
                 } else {
                     SettingsRow(symbol: "display", title: "No iPad Connected",
@@ -902,6 +973,7 @@ struct SettingsWindowView: View {
                             }
                         ),
                         displayPosition: s.displayPosition,
+                        iPadProductType: s.iPadProductType,
                         canTest: s.speaker,
                         onPlayTest: model.actions.playStereoTest,
                         compact: false
@@ -2067,34 +2139,28 @@ struct SettingsWindowView: View {
     /// Keep in sync with `WhatsNewSheet` in iPad `ClientUI.swift` on every release.
     private static let whatsNewItems: [WhatsNewItem] = [
         WhatsNewItem(
-            id: "scaling",
-            symbol: "sparkles.rectangle.stack",
-            title: "Sharper Display Sizes",
-            detail: "Five Sidecar-style sizes, with exact 1:1 pixels on iPad Pro 13-inch and 11-inch iPads."
+            id: "display",
+            symbol: "rectangle.on.rectangle",
+            title: "Arrange or Mirror Your Display",
+            detail: "In Display settings on your Mac, drag the iPad to match your desk or turn on Mirror Main Display."
         ),
         WhatsNewItem(
-            id: "setup",
-            symbol: "checklist",
-            title: "Easier First Setup",
-            detail: "A two-step Mac setup, live readiness for the first frame, and clearer Mac and iPad sound choices."
+            id: "motion",
+            symbol: "sparkles.rectangle.stack",
+            title: "Smoother Motion",
+            detail: "Scrolling is smoother over USB-C at 60 Hz. The iPad clears the previous picture when you disconnect."
         ),
         WhatsNewItem(
             id: "audio",
             symbol: "speaker.wave.2",
-            title: "Smoother Sound",
-            detail: "Both Speakers keeps its own sync for USB-C and Wi-Fi, with fewer dropouts and a cleaner crossover."
-        ),
-        WhatsNewItem(
-            id: "auth",
-            symbol: "touchid",
-            title: "Touch ID & Face ID",
-            detail: "Auto-Fill keeps working after you unlock with the iPad, prompts show which app asks, and background tasks no longer prompt."
+            title: "Position Your Speakers",
+            detail: "When you use both speakers, move the iPad in Audio settings to match where it sits on your desk."
         ),
         WhatsNewItem(
             id: "privacy",
             symbol: "checkmark.shield",
-            title: "Privacy & Reliability",
-            detail: "Shared Clipboard starts off for new installs, the iPad camera and microphone stay with one Mac, and a stalled stream recovers by itself."
+            title: "More Private Connections",
+            detail: "Your iPad uses a changing identifier for Wi-Fi discovery. Your Mac marks files received from the iPad as downloads."
         )
     ]
 
@@ -2125,6 +2191,257 @@ struct SettingsWindowView: View {
 /// Visual 4-card Display Space selector modeled after macOS System Settings › Displays
 /// and Vorssaint's Appearance cards: each tile previews the relative UI scale on the iPad
 /// with smooth spring & hover animations (respects Reduce Motion).
+/// Interactive macOS-style Display Arrangement canvas: drag the iPad smoothly
+/// around all four edges of the Mac display with live flush snapping and center detent.
+private struct DisplayArrangementView: View {
+    let placement: DisplayPlacement
+    let mainSize: CGSize
+    let virtualSize: CGSize
+    let isMirroring: Bool
+    let onChange: (DisplayPlacement) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragPlacement: DisplayPlacement?
+    @State private var dragStartOrigin: CGPoint?
+    @State private var lockedOriginOffset: CGPoint?
+
+    private var activePlacement: DisplayPlacement {
+        dragPlacement ?? placement
+    }
+
+    private var mainBounds: CGRect {
+        CGRect(origin: .zero, size: CGSize(width: max(640, mainSize.width), height: max(480, mainSize.height)))
+    }
+
+    private var safeVirtualSize: CGSize {
+        CGSize(width: max(480, virtualSize.width), height: max(360, virtualSize.height))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Display Arrangement")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(isMirroring
+                         ? "iPad is mirroring your main Mac display."
+                         : "Drag the iPad around your Mac to set where the cursor crosses.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if !isMirroring && !activePlacement.isCentered {
+                    Button("Center") {
+                        let centered = DisplayPlacement.centered(activePlacement.edge)
+                        dragPlacement = nil
+                        onChange(centered)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Text(isMirroring ? "Mirroring" : activePlacement.edge.title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
+                    )
+            }
+
+            GeometryReader { geo in
+                let pad: CGFloat = 16
+                let availW = max(160, geo.size.width - pad * 2)
+                let availH = max(140, geo.size.height - pad * 2)
+                // Single consistent worst-case scale so horizontal and vertical drags never
+                // overflow the canvas or jump in scale when crossing corners.
+                let spanW = (mainBounds.width + safeVirtualSize.width) * 1.08
+                let spanH = (mainBounds.height + safeVirtualSize.height) * 1.08
+                let scale = min(availW / spanW, availH / spanH)
+
+                let mainW = mainBounds.width * scale
+                let mainH = mainBounds.height * scale
+                let virtW = isMirroring ? mainW * 0.78 : safeVirtualSize.width * scale
+                let virtH = isMirroring ? mainH * 0.78 : safeVirtualSize.height * scale
+
+                let virtOriginCG = activePlacement.origin(for: safeVirtualSize, relativeTo: mainBounds)
+                let virtRectCG = CGRect(origin: virtOriginCG, size: safeVirtualSize)
+                let combinedCG = isMirroring ? mainBounds : mainBounds.union(virtRectCG)
+
+                // Center the combined arrangement cleanly inside the canvas; lock offset during drag
+                // so the Mac tile stays stationary under the pointer while crossing edges.
+                let canvasCenterX = geo.size.width / 2
+                let canvasCenterY = geo.size.height / 2
+                let computedOffset = CGPoint(
+                    x: canvasCenterX - combinedCG.midX * scale,
+                    y: canvasCenterY - combinedCG.midY * scale
+                )
+                let originOffset = lockedOriginOffset ?? computedOffset
+
+                let mainCenter = CGPoint(
+                    x: originOffset.x + mainBounds.midX * scale,
+                    y: originOffset.y + mainBounds.midY * scale
+                )
+                // In mirror mode, offset the smaller iPad tile slightly so both Mac (with menu bar)
+                // and iPad remain clearly recognizable as a mirrored stack.
+                let virtCenter: CGPoint = isMirroring
+                    ? CGPoint(x: mainCenter.x + 12, y: mainCenter.y + 12)
+                    : CGPoint(
+                        x: originOffset.x + virtRectCG.midX * scale,
+                        y: originOffset.y + virtRectCG.midY * scale
+                    )
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 1)
+                        )
+
+                    // Subtle center alignment guide while dragging near center
+                    if dragPlacement != nil && activePlacement.isCentered && !isMirroring {
+                        if activePlacement.edge == .left || activePlacement.edge == .right {
+                            Path { p in
+                                p.move(to: CGPoint(x: pad, y: mainCenter.y))
+                                p.addLine(to: CGPoint(x: geo.size.width - pad, y: mainCenter.y))
+                            }
+                            .stroke(Color.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        } else {
+                            Path { p in
+                                p.move(to: CGPoint(x: mainCenter.x, y: pad))
+                                p.addLine(to: CGPoint(x: mainCenter.x, y: geo.size.height - pad))
+                            }
+                            .stroke(Color.accentColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        }
+                    }
+
+                    // Main Mac display tile (with top menu bar strip)
+                    displayTile(
+                        width: mainW,
+                        height: mainH,
+                        label: "Mac",
+                        isMain: true,
+                        isSelected: false
+                    )
+                    .position(mainCenter)
+                    .zIndex(isMirroring ? 0 : 1)
+
+                    // Draggable iPad display tile
+                    displayTile(
+                        width: virtW,
+                        height: virtH,
+                        label: "iPad",
+                        isMain: false,
+                        isSelected: dragPlacement != nil || isMirroring
+                    )
+                    .position(virtCenter)
+                    .zIndex(2)
+                    .gesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("arrangementCanvas"))
+                            .onChanged { value in
+                                guard !isMirroring, scale > 0 else { return }
+                                if dragStartOrigin == nil {
+                                    dragStartOrigin = placement.origin(for: safeVirtualSize, relativeTo: mainBounds)
+                                    lockedOriginOffset = computedOffset
+                                }
+                                let start = dragStartOrigin ?? .zero
+                                let proposed = CGPoint(
+                                    x: start.x + value.translation.width / scale,
+                                    y: start.y + value.translation.height / scale
+                                )
+                                dragPlacement = DisplayPlacement.snap(
+                                    proposedOrigin: proposed,
+                                    displaySize: safeVirtualSize,
+                                    relativeTo: mainBounds
+                                )
+                            }
+                            .onEnded { _ in
+                                defer {
+                                    dragStartOrigin = nil
+                                    dragPlacement = nil
+                                    lockedOriginOffset = nil
+                                }
+                                guard !isMirroring, let final = dragPlacement else { return }
+                                onChange(final)
+                            }
+                    )
+                    .animation(reduceMotion || dragPlacement != nil ? nil : .spring(response: 0.24, dampingFraction: 0.85), value: activePlacement)
+                    .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.85), value: isMirroring)
+                }
+                .coordinateSpace(name: "arrangementCanvas")
+            }
+            .frame(height: 236)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Display Arrangement")
+            .accessibilityValue(isMirroring
+                                ? "Mirroring Main Display"
+                                : "iPad \(activePlacement.edge.title) of Mac, \(activePlacement.isCentered ? "centered" : "\(Int((activePlacement.alignment * 100).rounded())) percent along edge")")
+            .accessibilityHint("Drag to move the iPad around your Mac, or adjust to cycle edges.")
+            .accessibilityAdjustableAction { direction in
+                guard !isMirroring else { return }
+                let all = DisplayPosition.allCases
+                guard let idx = all.firstIndex(of: activePlacement.edge) else { return }
+                let nextIdx = direction == .increment ? (idx + 1) % all.count : (idx + all.count - 1) % all.count
+                onChange(.centered(all[nextIdx]))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func displayTile(width: CGFloat, height: CGFloat, label: String, isMain: Bool, isSelected: Bool) -> some View {
+        let radius: CGFloat = isMain ? 7 : 6
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return ZStack(alignment: .top) {
+            // Crisp macOS-style coastal sunset/horizon wallpaper gradient
+            LinearGradient(
+                colors: isMain
+                    ? [
+                        Color(red: 0.27, green: 0.43, blue: 0.67),
+                        Color(red: 0.78, green: 0.54, blue: 0.42),
+                        Color(red: 0.24, green: 0.30, blue: 0.42)
+                    ]
+                    : [
+                        Color(red: 0.24, green: 0.41, blue: 0.66),
+                        Color(red: 0.72, green: 0.50, blue: 0.40),
+                        Color(red: 0.22, green: 0.28, blue: 0.40)
+                    ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            // Top menu bar strip on the main Mac display (macOS System Settings cue)
+            if isMain {
+                Rectangle()
+                    .fill(Color.white.opacity(0.76))
+                    .frame(height: max(5, min(9, height * 0.08)))
+            }
+
+            VStack {
+                Spacer()
+                Text(label)
+                    .font(.system(size: isMain ? 11 : 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.black.opacity(0.36)))
+                    .padding(.bottom, 6)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(
+                isSelected ? Color.accentColor : Color.white.opacity(colorScheme == .dark ? 0.28 : 0.65),
+                lineWidth: isSelected ? 2 : 1
+            )
+        )
+        .shadow(color: Color.black.opacity(isSelected ? 0.24 : 0.14), radius: isSelected ? 8 : 5, y: 2)
+    }
+}
+
 private struct DisplaySpaceVisualPicker: View {
     @Binding var selection: VirtualDisplayController.Space
     var isEnabled: Bool

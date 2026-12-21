@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 PUBLIC_DOCS = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "docs/COMPATIBILITY.md",
-               "docs/FEATURES.md", "docs/share/PANDUAN-INSTALASI.txt"]
+               "docs/FEATURES.md", "docs/share/INSTALLATION-GUIDE.txt"]
 
 # Wording no document may use, with the reason shown to the writer.
 FORBIDDEN = [
@@ -147,7 +147,7 @@ def run_offline(root):
             continue
         text = path.read_text()
         errors += check_document(name, text, facts, build, root)
-        if name in ("README.md", "docs/share/PANDUAN-INSTALASI.txt"):
+        if name in ("README.md", "docs/share/INSTALLATION-GUIDE.txt"):
             errors += check_requirements(name, text, build)
     return facts, build, errors
 

@@ -14,15 +14,21 @@ fi
 
 WITH_SCREENSAVER=1
 PREBUILT=""
+MODULE_TEAM=""
+EXPECT_FP=""
 AUTO_CONFIRM=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-screensaver) WITH_SCREENSAVER=1 ;;
         --sudo-only) WITH_SCREENSAVER=0 ;;
         --yes) AUTO_CONFIRM=1 ;;
+        # With --yes, a new key is installed only when its fingerprint is this one (CL-006).
+        --expect-fingerprint) EXPECT_FP="${2:?--expect-fingerprint needs the 16-character fingerprint}"; shift ;;
         # Use pam_wireddisplay.so and WiredDisplayAuth.bundle from DIR (the app's
         # Install Touch ID button does this), so the Mac needs neither clang nor python3.
         --prebuilt) PREBUILT="${2:?--prebuilt needs a directory}"; shift ;;
+        # Prebuilt modules outside an app bundle must name the team that signed them (CL-007).
+        --team) MODULE_TEAM="${2:?--team needs a team ID}"; shift ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -82,6 +88,23 @@ if [[ ! -f "${CACHED_KEY}" ]]; then
     echo "3. Re-run this script." >&2
     exit 1
 fi
+# The host writes this file as the user, mode 600, in a 700 folder (CL-006). Anything else
+# (a link, another owner, a file others can write) is not the host's key.
+TARGET_UID=$(id -u "${TARGET_USER}")
+for candidate in "$(dirname "${CACHED_KEY}")" "${CACHED_KEY}"; do
+    if [[ -L "${candidate}" ]]; then
+        echo "error: ${candidate} is a symbolic link; refusing to read the iPad key through it." >&2
+        exit 1
+    fi
+    if [[ "$(stat -f '%u' "${candidate}")" -ne "${TARGET_UID}" || $((8#$(stat -f '%Lp' "${candidate}") & 022)) -ne 0 ]]; then
+        echo "error: ${candidate} must belong to ${TARGET_USER} and be writable only by them." >&2
+        exit 1
+    fi
+done
+if [[ "$(stat -f '%z' "${CACHED_KEY}")" -gt 256 ]]; then
+    echo "error: ${CACHED_KEY} is too large to be an iPad public key." >&2
+    exit 1
+fi
 
 mkdir -p "${KEY_DIR}" "${PAM_DIR}"
 chown root:wheel "${INSTALL_DIR}" "${KEY_DIR}" "${PAM_DIR}"
@@ -110,10 +133,32 @@ else
     MODULES="${TMP_BUILD_DIR}/modules"
     OUT="${MODULES}" "${REPO_ROOT}/scripts/build-pam-modules.sh" >/dev/null
 fi
-TMP_SO="${MODULES}/pam_wireddisplay.so"
-for f in "${TMP_SO}" "${MODULES}/WiredDisplayAuth.bundle"; do
+for f in "${MODULES}/pam_wireddisplay.so" "${MODULES}/WiredDisplayAuth.bundle"; do
     [[ -e "${f}" ]] || { echo "error: missing ${f}" >&2; exit 1; }
 done
+# Copy the modules where only root can write, check their signatures there, and install
+# those copies, so nothing can swap them after the check (CL-007).
+STAGED_MODULES="${TMP_BUILD_DIR}/staged-modules"
+mkdir -m 700 "${STAGED_MODULES}"
+ditto "${MODULES}/pam_wireddisplay.so" "${STAGED_MODULES}/pam_wireddisplay.so"
+ditto "${MODULES}/WiredDisplayAuth.bundle" "${STAGED_MODULES}/WiredDisplayAuth.bundle"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERIFY="${SCRIPT_DIR}/verify-auth-modules.sh"
+[[ -f "${VERIFY}" ]] || { echo "error: missing ${VERIFY}" >&2; exit 1; }
+if [[ -z "${PREBUILT}" ]]; then
+    VERIFY_ARGS=(--allow-adhoc)          # root just built them from this checkout
+elif [[ -n "${MODULE_TEAM}" ]]; then
+    VERIFY_ARGS=(--team "${MODULE_TEAM}")
+else
+    CARRIER_APP="$(cd "${PREBUILT}/../../.." 2>/dev/null && pwd || true)"
+    if [[ "${CARRIER_APP}" != *.app || "$(cd "${PREBUILT}" && pwd)" != "${CARRIER_APP}/Contents/Resources/TouchID" ]]; then
+        echo "error: --prebuilt modules outside WiredDisplayHost.app need --team TEAMID." >&2
+        exit 1
+    fi
+    VERIFY_ARGS=(--app "${CARRIER_APP}")
+fi
+bash "${VERIFY}" "${STAGED_MODULES}" "${VERIFY_ARGS[@]}" >/dev/null
+TMP_SO="${STAGED_MODULES}/pam_wireddisplay.so"
 
 # Stage the candidate key into a root-owned 0600 file before computing its fingerprint
 # and asking for confirmation (prevents user-cache TOCTOU swapping).
@@ -128,7 +173,13 @@ FP=$(base64 -d < "${STAGED_KEY}" | shasum -a 256 | cut -c1-16)
 
 if [[ -f "${KEY_FILE}" ]] && cmp -s "${STAGED_KEY}" "${KEY_FILE}"; then
     echo "Keeping already-enrolled iPad biometric key (fingerprint: ${FP})"
-elif [[ "${AUTO_CONFIRM}" -ne 1 ]]; then
+elif [[ "${AUTO_CONFIRM}" -eq 1 ]]; then
+    # Unattended installs name the key they expect; a key from the cache alone is not enough.
+    if [[ "${EXPECT_FP}" != "${FP}" ]]; then
+        echo "error: --yes installs a new biometric key only with --expect-fingerprint matching it (the cache holds ${FP})." >&2
+        exit 1
+    fi
+else
     echo ""
     echo "iPad biometric public key fingerprint: ${FP}"
     echo "Verify this matches the fingerprint shown on your iPad (Controls > More > Face ID / Touch ID enrolled)."
@@ -229,7 +280,7 @@ if [[ -e "${OLD_PAM_SO}" ]] && ! grep -Fq "${OLD_PAM_SO}" /etc/pam.d/sudo_local 
 fi
 
 if [[ "${WITH_SCREENSAVER}" -eq 1 ]]; then
-    TMP_BUNDLE="${MODULES}/WiredDisplayAuth.bundle"
+    TMP_BUNDLE="${STAGED_MODULES}/WiredDisplayAuth.bundle"
 
     mkdir -p "/Library/Security/SecurityAgentPlugins"
     rm -rf "${AUTH_BUNDLE_DIR}"

@@ -17,13 +17,17 @@ public enum DeviceClaimFilter {
         return devices.filter { !claimedByOthers.contains(serial($0)) }
     }
 
+    /// `isActive` recognises a receiver that advertises a rotating tag instead of a fingerprint
+    /// prefix (CL-005); a peer it matches is served by another controller and is skipped.
     public static func filterWiFiPeers<T>(
         _ peers: [T],
         fingerprintPrefix: (T) -> String?,
-        activePeerFingerprints: Set<String>
+        activePeerFingerprints: Set<String>,
+        isActive: (T) -> Bool = { _ in false }
     ) -> [T] {
         guard !activePeerFingerprints.isEmpty else { return peers }
         return peers.filter { peer in
+            if isActive(peer) { return false }
             guard let prefix = fingerprintPrefix(peer), !prefix.isEmpty else { return true }
             return !activePeerFingerprints.contains { active in
                 !active.isEmpty && (active.hasPrefix(prefix) || prefix.hasPrefix(active))

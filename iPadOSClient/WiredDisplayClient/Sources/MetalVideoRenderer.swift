@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreVideo
 import Metal
+import os
 import QuartzCore
 import VideoToolbox
 import WDVideo
@@ -87,6 +88,7 @@ final class SwitchableSink: VideoSink, @unchecked Sendable {
         let previous: VideoSink? = lock.withLock {
             let next = wanted && metal != nil
             guard next != useMetal else { return nil }
+            DevTrace.shared?.event("renderer_path", from: useMetal ? "metal" : "layer", to: next ? "metal" : "layer")
             let old = useMetal ? (metal ?? standard) : standard
             useMetal = next
             switched = true
@@ -99,6 +101,8 @@ final class SwitchableSink: VideoSink, @unchecked Sendable {
     func takeSwitch() -> Bool { lock.withLock { defer { switched = false }; return switched } }
 
     private var current: VideoSink { lock.withLock { useMetal ? (metal ?? standard) : standard } }
+    /// Frames go to `MetalVideoRenderer` (DevTrace `path`).
+    var usesMetal: Bool { lock.withLock { useMetal && metal != nil } }
     var isFailed: Bool { current.isFailed }
     var needsFlush: Bool { current.needsFlush }
     var failureDescription: String? { current.failureDescription }
@@ -116,14 +120,25 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    /// K-072: streamlined 1:1 fragment pipeline with zero lens/upscale/sharpen registers
+    /// for steady-state native Retina streaming.
+    private let fastPipeline: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
     /// Decode and presentation run on separate queues (D-042): waiting for a
     /// drawable never holds up decoding, and the newest decoded frame wins.
     private let decodeQueue = DispatchQueue(label: "wireddisplay.metal.decode", qos: .userInteractive)
     private let presentQueue = DispatchQueue(label: "wireddisplay.metal.present", qos: .userInteractive)
     private let lock = NSLock()
-    private var pending: (buffer: CVPixelBuffer, enqueued: CFTimeInterval, decoded: CFTimeInterval,
-                          sampleID: Int64, transitMS: Double?)?
+    private struct PendingFrame: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        let enqueued: CFTimeInterval
+        let decoded: CFTimeInterval
+        let sampleID: Int64
+        let transitMS: Double?
+    }
+    /// Owns `pending`, `lastFrame`, `generation`, and `backgrounded` under `lock`
+    /// so `takeForDraw()` and `lastFrame` caching are atomic (audit CR-006).
+    private var frameCache = RendererFrameCache<PendingFrame>()
     private struct PresentationTiming {
         let total: CFTimeInterval
         let decode: CFTimeInterval
@@ -133,8 +148,6 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     }
 
     private var gpuTimes: [CFTimeInterval] = []
-    /// Bumped by flush: decodes and presents from before it are dropped.
-    private var generation = 0
     /// Presented-frame meter: when frames actually reached the glass.
     private var presented: [PresentationTiming] = []
     private var meterStart = CACurrentMediaTime()
@@ -200,11 +213,29 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         var bulgeRadius: Float = 1
     }
     private var lens: Lens?
-    private var lastFrame: CVPixelBuffer?
     private static let replayID = Int64.min
     private var scaledTextStrength: Float = 0
-    private var backgrounded = false
+    private var configuredRefreshHz: Int = 60
     private let scaledTextEnabled = !ProcessInfo.processInfo.arguments.contains("--disable-scaled-text-detail")
+    private let fastShaderEnabled: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-fast-shader") { return false }
+        if UserDefaults.standard.string(forKey: "WDFastShader")?.lowercased() == "off" { return false }
+        return true
+    }()
+    private let presentPacingEnabled: Bool = {
+        if ProcessInfo.processInfo.arguments.contains("--disable-present-pacing") { return false }
+        if UserDefaults.standard.string(forKey: "WDPresentPacing")?.lowercased() == "off" { return false }
+        return true
+    }()
+
+    /// K-072: minimum on-screen duration before presenting the next drawable.
+    /// `0.78 * framePeriod` (~13.0 ms at 60 Hz, ~6.5 ms at 120 Hz) stays comfortably below
+    /// one refresh interval so frames never slip a vsync, while preventing CoreAnimation from
+    /// collapsing two consecutive drawables into the same vsync slot (`replaced_before_shown`).
+    static func presentMinimumDuration(refreshHz: Int) -> CFTimeInterval {
+        let hz = max(30, refreshHz)
+        return (1.0 / Double(hz)) * 0.78
+    }
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
@@ -497,6 +528,62 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             }
             return half4(saturate(rgb), 1.0h);
         }
+        // K-072: dedicated 1:1 native-Retina fast path (no lens/upscale/sharpen registers or branches).
+        // Preserves bit-identical BT.709 YCbCr->RGB and optional micro-deband + TPDF IGN dither.
+        fragment half4 fmainFast(Out in [[stage_in]], texture2d<half> luma [[texture(0)]],
+                                 texture2d<half> chroma [[texture(1)]],
+                                 constant float2 &siting [[buffer(0)]],
+                                 constant uint &smoothGradients [[buffer(4)]],
+                                 constant float4 &range [[buffer(5)]]) {
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            uint2 pixel = uint2(in.position.xy);
+            float2 uv = in.uv;
+            half lumaCode = luma.read(pixel).r;
+            bool fullChroma = luma.get_width() == chroma.get_width() && luma.get_height() == chroma.get_height();
+            half2 chromaCode = fullChroma ? chroma.read(pixel).rg : chroma.sample(s, uv + siting).rg;
+            float ign = 0.0f;
+            if (smoothGradients != 0u) {
+                ign = fract(52.9829189f * fract(dot(in.position.xy, float2(0.06711056f, 0.00583715f))));
+                float radius = 20.0f * (0.25f + 0.75f * ign);
+                float angle = ign * 6.2831853f;
+                float2 invSize = 1.0f / float2(float(luma.get_width()), float(luma.get_height()));
+                float2 d1 = float2(cos(angle), sin(angle)) * radius * invSize;
+                float2 d2 = float2(-d1.y, d1.x);
+                half y0 = luma.sample(s, uv + d1).r;
+                half y1 = luma.sample(s, uv - d1).r;
+                half y2 = luma.sample(s, uv + d2).r;
+                half y3 = luma.sample(s, uv - d2).r;
+                half yMaxDiff = max(max(abs(y0 - lumaCode), abs(y1 - lumaCode)),
+                                    max(abs(y2 - lumaCode), abs(y3 - lumaCode)));
+                if (yMaxDiff < half(3.2 / 255.0)) {
+                    float2 cuv = uv + siting;
+                    half2 c0 = chroma.sample(s, cuv + d1).rg;
+                    half2 c1 = chroma.sample(s, cuv - d1).rg;
+                    half2 c2 = chroma.sample(s, cuv + d2).rg;
+                    half2 c3 = chroma.sample(s, cuv - d2).rg;
+                    half cMaxDiff = max(max(max(abs(c0.x - chromaCode.x), abs(c0.y - chromaCode.y)),
+                                            max(abs(c1.x - chromaCode.x), abs(c1.y - chromaCode.y))),
+                                        max(max(abs(c2.x - chromaCode.x), abs(c2.y - chromaCode.y)),
+                                            max(abs(c3.x - chromaCode.x), abs(c3.y - chromaCode.y))));
+                    if (cMaxDiff < half(3.2 / 255.0)) {
+                        half w = 1.0h - smoothstep(half(1.6 / 255.0), half(3.2 / 255.0), max(yMaxDiff, cMaxDiff));
+                        lumaCode = mix(lumaCode, (y0 + y1 + y2 + y3) * 0.25h, w);
+                        chromaCode = mix(chromaCode, (c0 + c1 + c2 + c3) * 0.25h, w);
+                    }
+                }
+            }
+            half y = (lumaCode - half(range.x)) * half(range.y);
+            half2 c = (chromaCode - half(range.z)) * half(range.w);
+            half3 rgb = half3(y + 1.5748h * c.y, y - 0.1873h * c.x - 0.4681h * c.y, y + 1.8556h * c.x);
+            if (smoothGradients != 0u) {
+                float ign2 = fract(52.9829189f * fract(dot(in.position.xy + float2(5.588238f, 5.588238f),
+                                                           float2(0.06711056f, 0.00583715f))));
+                half dither = half(ign - ign2) * half(1.0 / 255.0);
+                half3 edgeMask = step(half3(0.5 / 255.0), rgb) * step(rgb, half3(254.5 / 255.0));
+                rgb += dither * edgeMask;
+            }
+            return half4(saturate(rgb), 1.0h);
+        }
         """
         guard let library = try? device.makeLibrary(source: source, options: nil),
               let vertex = library.makeFunction(name: "vmain"), let fragment = library.makeFunction(name: "fmain") else {
@@ -508,6 +595,16 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         descriptor.colorAttachments[0].pixelFormat = .bgr10a2Unorm
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { return nil }
         self.pipeline = pipeline
+        if let fastFrag = library.makeFunction(name: "fmainFast") {
+            let fastDesc = MTLRenderPipelineDescriptor()
+            fastDesc.vertexFunction = vertex
+            fastDesc.fragmentFunction = fastFrag
+            fastDesc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
+            self.fastPipeline = try? device.makeRenderPipelineState(descriptor: fastDesc)
+        } else {
+            self.fastPipeline = nil
+        }
+        ClientLog.write("metal: fastShader=\(fastShaderEnabled && self.fastPipeline != nil) presentPacing=\(presentPacingEnabled)")
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
         layer.device = device
         layer.pixelFormat = .bgr10a2Unorm // keeps 10-bit streams 10-bit to the panel
@@ -601,6 +698,9 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         // the drawable now, rather than allocating an old-sized drawable first.
         let newSize: CGSize? = lock.withLock {
             scaledTextStrength = strength
+            if let config, config.refreshHz >= 30 {
+                configuredRefreshHz = Int(config.refreshHz)
+            }
             guard let config, config.pixelWidth > 0, config.pixelHeight > 0 else {
                 configuredVideoSize = .zero
                 return nil
@@ -620,8 +720,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     /// while background audio keeps the process alive.
     func setBackgrounded(_ isBackground: Bool) {
         lock.withLock {
-            backgrounded = isBackground
-            if isBackground { pending = nil }
+            frameCache.setBackgrounded(isBackground)
         }
         if isBackground {
             // Drain any in-flight drawPending/clearToBlack before UIKit enters background.
@@ -635,9 +734,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     func setLens(_ new: Lens?) {
         let draw = lock.withLock { () -> Bool in
             lens = new
-            guard !backgrounded, pending == nil, let lastFrame else { return false }
-            pending = (lastFrame, CACurrentMediaTime(), CACurrentMediaTime(), Self.replayID, nil)
-            return true
+            return frameCache.requestLensReplay()
         }
         if draw { presentQueue.async { self.drawPending() } }
     }
@@ -651,9 +748,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     func flush(removingImage: Bool) {
         lock.withLock {
             failed = nil
-            pending = nil
-            if removingImage { lastFrame = nil }
-            generation += 1
+            frameCache.flush(removingImage: removingImage)
             newestDecodedID = .min
             backlog.reset()
             queuedSamples.removeAll()
@@ -695,15 +790,20 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 skipBelow = token
                 queuedSamples.drop(below: token)
             }
-            return (generation, token)
+            return (frameCache.generation, token)
         }
         guard let admitted else {
             trace(wireID, "decode-rejected")
+            DevTrace.shared?.fill(.client, wts: wireID, finish: true) {
+                $0.d9 = TraceFrame.nanos(seconds: enqueued)
+                $0.drop = .decodeRejected
+            }
             return
         }
+        DevTrace.shared?.fill(.client, wts: wireID) { $0.d9 = TraceFrame.nanos(seconds: enqueued) }
         trace(wireID, "decode-admitted")
         decodeQueue.async { [self] in
-            decode(enqueued: enqueued, generation: admitted.generation, token: admitted.token)
+            decode(enqueued: enqueued, generation: admitted.generation, token: admitted.token, wireID: wireID)
         }
     }
 
@@ -722,22 +822,26 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
 
     // MARK: decode (decodeQueue)
 
-    private func decode(enqueued: CFTimeInterval, generation: Int, token: Int) {
+    private func decode(enqueued: CFTimeInterval, generation: Int, token: Int, wireID: Int64) {
         let finishBacklog: @Sendable () -> Void = { [weak self] in
             self?.lock.withLock {
-                if self?.generation == generation { self?.backlog.finished() }
+                if self?.frameCache.generation == generation { self?.backlog.finished() }
             }
         }
         // Flushed meanwhile, or overtaken by a keyframe while behind.
         // Overtaken samples were already freed at admission (CR-005), so a
         // superseded trace is logged only for one still held here.
         let taken: (sample: CMSampleBuffer?, current: Bool) = lock.withLock {
-            (queuedSamples.take(token), self.generation == generation && token >= skipBelow)
+            (queuedSamples.take(token), self.frameCache.generation == generation && token >= skipBelow)
         }
         guard taken.current, let sample = taken.sample else {
             if let stale = taken.sample {
-                trace(CMTimeConvertScale(stale.presentationTimeStamp, timescale: 1_000_000_000, method: .default).value,
-                      "decode-superseded")
+                let staleID = CMTimeConvertScale(stale.presentationTimeStamp, timescale: 1_000_000_000, method: .default).value
+                trace(staleID, "decode-superseded")
+                DevTrace.shared?.fill(.client, wts: staleID, finish: true) { $0.drop = .decodeSuperseded }
+            } else {
+                // Freed at admission (overtaken by a keyframe) or by a flush.
+                DevTrace.shared?.fill(.client, wts: wireID, finish: true) { $0.drop = .decodeSuperseded }
             }
             finishBacklog()
             return
@@ -778,42 +882,58 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             guard let self else { return }
             guard status == noErr, let image else {
                 self.trace(sampleID, "decode-failed")
+                DevMetrics.shared?.event("decode-failed", ["status": Int(status), "host_ts": sampleID])
+                DevTrace.shared?.fill(.client, wts: sampleID, finish: true) { $0.drop = .decodeFailed }
+                DevTrace.shared?.event("decode_failed", reason: "\(status)", fields: ["wts": sampleID])
                 self.lock.withLock {
-                    if self.generation == generation, self.formatGeneration == fmtGen {
+                    if self.frameCache.generation == generation, self.formatGeneration == fmtGen {
                         self.failed = "decode \(status)"
                     }
                 }
                 return
             }
+            let decodedAt = CACurrentMediaTime()
             let needsDraw = self.lock.withLock { () -> Bool in
-                guard self.generation == generation, self.formatGeneration == fmtGen, !self.backgrounded else { return false }
+                guard self.frameCache.generation == generation, self.formatGeneration == fmtGen, !self.frameCache.backgrounded else {
+                    let reason: TraceFrame.Drop = self.frameCache.backgrounded ? .backgrounded : .decodeSuperseded
+                    DevTrace.shared?.fill(.client, wts: sampleID, finish: true) {
+                        $0.d10 = TraceFrame.nanos(seconds: decodedAt)
+                        $0.drop = reason
+                    }
+                    return false
+                }
                 // A delayed callback can arrive even after the newer frame has been
                 // removed from pending and submitted to Metal.
                 guard sampleID > self.newestDecodedID else {
                     self.replacedBeforeShown += 1
                     self.trace(sampleID, "decode-stale")
+                    DevTrace.shared?.fill(.client, wts: sampleID, finish: true) {
+                        $0.d10 = TraceFrame.nanos(seconds: decodedAt)
+                        $0.drop = .decodeStale
+                    }
                     return false
                 }
                 self.newestDecodedID = sampleID
                 self.trace(sampleID, "decoded")
-                let had = self.pending != nil
-                let replaced = had && self.pending?.sampleID != Self.replayID
-                let previousID = self.pending?.sampleID
+                DevTrace.shared?.fill(.client, wts: sampleID) { $0.d10 = TraceFrame.nanos(seconds: decodedAt) }
                 let decoded = CACurrentMediaTime()
-                self.pending = (image, enqueued, decoded, sampleID, transitMS)
-                if replaced {
+                let staged = self.frameCache.stageDecoded(PendingFrame(buffer: image, enqueued: enqueued, decoded: decoded,
+                                                                       sampleID: sampleID, transitMS: transitMS))
+                if let previous = staged.replaced {
                     self.replacedBeforeShown += 1
-                    if let previous = previousID { self.trace(previous, "render-replaced") }
+                    self.trace(previous.sampleID, "render-replaced")
+                    DevTrace.shared?.fill(.client, wts: previous.sampleID, finish: true) { $0.drop = .replacedBeforeShown }
                 }
-                return !had
+                return staged.shouldScheduleDraw
             }
             if needsDraw { self.presentQueue.async { self.drawPending() } }
         }
         if status != noErr {
             trace(sampleID, "decode-submit-failed")
+            DevTrace.shared?.fill(.client, wts: sampleID, finish: true) { $0.drop = .decodeFailed }
             finishBacklog()
             lock.withLock {
-                if self.generation == generation { failed = "decode submit \(status)" }
+                if self.frameCache.generation == generation { failed = "decode submit \(status)" }
             }
         }
     }
@@ -863,7 +983,7 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
     /// Clears the Metal layer to black without touching `layer.contents`
     /// (setting `CAMetalLayer.contents = nil` detaches its drawable swapchain on iPadOS).
     private func clearToBlack() {
-        guard !lock.withLock({ backgrounded }) else { return }
+        guard !lock.withLock({ frameCache.backgrounded }) else { return }
         guard let drawable = layer.nextDrawable(),
               let commands = queue.makeCommandBuffer() else { return }
         let pass = MTLRenderPassDescriptor()
@@ -875,12 +995,12 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             encoder.endEncoding()
         }
         commands.present(drawable)
-        guard !lock.withLock({ backgrounded }) else { return }
+        guard !lock.withLock({ frameCache.backgrounded }) else { return }
         commands.commit()
     }
 
     private func drawPending(retry: Int = 0) {
-        guard lock.withLock({ !backgrounded && pending != nil }) else { return }
+        guard lock.withLock({ !frameCache.backgrounded && frameCache.pending != nil }) else { return }
         // Drawable acquisition can block. Pick the freshest decoded frame after that wait.
         let drawableRequested = CACurrentMediaTime()
         guard let drawable = layer.nextDrawable() else {
@@ -890,39 +1010,37 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
             // A newer decode only schedules a draw when nothing is pending,
             // so retry here (bounded; the next decode takes over after).
             if retry < 10 {
-                let generation = lock.withLock { self.generation }
+                let generation = lock.withLock { self.frameCache.generation }
                 presentQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                    guard let self, self.lock.withLock({ self.generation == generation }) else { return }
+                    guard let self, self.lock.withLock({ self.frameCache.generation == generation }) else { return }
                     self.drawPending(retry: retry + 1)
                 }
             } else {
                 lock.withLock {
-                    if let pending, pending.sampleID != Self.replayID {
+                    if let dropped = frameCache.dropPending(), !dropped.isReplay {
                         replacedBeforeShown += 1
-                        trace(pending.sampleID, "drawable-timeout")
+                        trace(dropped.frame.sampleID, "drawable-timeout")
+                        DevTrace.shared?.fill(.client, wts: dropped.frame.sampleID, finish: true) {
+                            $0.dreq = TraceFrame.nanos(seconds: drawableRequested)
+                            $0.drop = .noDrawable
+                        }
                     }
-                    pending = nil
                 } // the next decoded frame schedules a draw again
                 ClientLog.write("metal: no drawable after \(retry) retries; frame dropped")
+                DevMetrics.shared?.count("present.no_drawable")
             }
             return
         }
         let drawableAcquired = CACurrentMediaTime()
-        // Take pending atomically before creating textures: if a newer frame decodes
-        // while this one is preparing, it must see `pending == nil` so it schedules
-        // the next `drawPending()` (leaving `pending` set stranded draws permanently).
+        // Take pending, cache lastFrame, and read generation + lens in one lock so
+        // flush(removingImage: true) can never be overwritten by a stale frame (CR-006).
         guard let cache = textureCache,
-              let (frame, renderGeneration) = lock.withLock({ () -> ((buffer: CVPixelBuffer, enqueued: CFTimeInterval, decoded: CFTimeInterval, sampleID: Int64, transitMS: Double?), Int)? in
-                  guard let pending else { return nil }
-                  self.pending = nil
-                  return (pending, generation)
+              let (frame, replay, renderGeneration, lens) = lock.withLock({ () -> (PendingFrame, Bool, Int, Lens?)? in
+                  guard let taken = frameCache.takeForDraw() else { return nil }
+                  return (taken.frame, taken.isReplay, taken.generation, self.lens)
               }) else { return }
         let buffer = frame.buffer
-        let replay = frame.sampleID == Self.replayID
-        let lens = lock.withLock { () -> Lens? in
-            if !replay { lastFrame = buffer }
-            return self.lens
-        }
+        let traceSampleID = replay ? Self.replayID : frame.sampleID
         // Match CAMetalLayer colorspace to the decoded frame's primaries so Display P3
         // streams render with full wide-gamut saturation instead of sRGB desaturation.
         let isP3 = Self.isDisplayP3(buffer)
@@ -941,7 +1059,8 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         guard let luma = texture(buffer, plane: 0, format: tenBit ? .r16Unorm : .r8Unorm, cache: cache),
               let chroma = texture(buffer, plane: 1, format: tenBit ? .rg16Unorm : .rg8Unorm, cache: cache),
               let commands = queue.makeCommandBuffer() else {
-            trace(frame.sampleID, "render-setup-failed")
+            trace(traceSampleID, "render-setup-failed")
+            if !replay { DevTrace.shared?.fill(.client, wts: frame.sampleID, finish: true) { $0.drop = .renderFailed } }
             return
         }
         // Aspect fit, like videoGravity .resizeAspect.
@@ -976,13 +1095,14 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
-            trace(frame.sampleID, "render-encoder-failed")
+            trace(traceSampleID, "render-encoder-failed")
+            if !replay { DevTrace.shared?.fill(.client, wts: frame.sampleID, finish: true) { $0.drop = .renderFailed } }
             return
         }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
         // 1 = 1:1 pixel-matched; 2 = upscaling crisp 1:1 Larger framebuffer on GPU; 0 = general linear.
-        let isCongestionScaled = lock.withLock { congestionScaled }
+        let (isCongestionScaled, textStrength, smoothGradients, refreshHz) = lock.withLock {
+            (congestionScaled, scaledTextStrength, smoothGradientsEnabled, configuredRefreshHz)
+        }
         var sampleMode: UInt32 = if isCongestionScaled {
             0
         } else if target == video {
@@ -992,25 +1112,36 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         } else {
             0
         }
-        encoder.setFragmentBytes(&sampleMode, length: MemoryLayout<UInt32>.size, index: 1)
-        var textStrength = lock.withLock { scaledTextStrength }
-        encoder.setFragmentBytes(&textStrength, length: MemoryLayout<Float>.size, index: 2)
         var siting = Self.chromaSiting(buffer)
-        encoder.setFragmentBytes(&siting, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
-        // Off (amp 0) outside transitions: the frame goes straight through, as before.
-        let quad = SIMD2(Float(target.width) * rect.z / 2, Float(target.height) * rect.w / 2)
-        let origin = SIMD2(Float(target.width) * (rect.x + 1) / 2, Float(target.height) * (1 - (rect.y + rect.w + 1) / 2))
-        var lensBytes: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, Float, Float, Float, Float, Float, Float,
-                        Float, Float, Float, SIMD4<Float>) =
-            (lens?.center ?? .zero, quad, origin, lens?.radius ?? 0, lens?.ring ?? 1, lens?.amp ?? 0,
-             lens?.bevel ?? 1, lens?.bevelAmp ?? 0, lens?.dispersion ?? 1, lens?.echo ?? 0,
-             lens?.bulge ?? 0, lens?.bulgeRadius ?? 1, lens?.fringe ?? .zero)
-        encoder.setFragmentBytes(&lensBytes, length: MemoryLayout.size(ofValue: lensBytes), index: 3)
-        var smoothFlag: UInt32 = lock.withLock { smoothGradientsEnabled } ? 1 : 0
-        encoder.setFragmentBytes(&smoothFlag, length: MemoryLayout<UInt32>.size, index: 4)
+        var smoothFlag: UInt32 = smoothGradients ? 1 : 0
         // CR-007: 8-bit and 10-bit planes need their own black, white and chroma levels.
         var range = VideoRangeCoefficients.forTenBit(tenBit).packed
-        encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
+        let useFastPath = fastShaderEnabled && fastPipeline != nil && lens == nil && sampleMode == 1 && textStrength == 0
+        if useFastPath, let fast = fastPipeline {
+            encoder.setRenderPipelineState(fast)
+            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            encoder.setFragmentBytes(&siting, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+            encoder.setFragmentBytes(&smoothFlag, length: MemoryLayout<UInt32>.size, index: 4)
+            encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
+        } else {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            encoder.setFragmentBytes(&sampleMode, length: MemoryLayout<UInt32>.size, index: 1)
+            var strength = textStrength
+            encoder.setFragmentBytes(&strength, length: MemoryLayout<Float>.size, index: 2)
+            encoder.setFragmentBytes(&siting, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+            // Off (amp 0) outside transitions: the frame goes straight through, as before.
+            let quad = SIMD2(Float(target.width) * rect.z / 2, Float(target.height) * rect.w / 2)
+            let origin = SIMD2(Float(target.width) * (rect.x + 1) / 2, Float(target.height) * (1 - (rect.y + rect.w + 1) / 2))
+            var lensBytes: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>, Float, Float, Float, Float, Float, Float,
+                            Float, Float, Float, SIMD4<Float>) =
+                (lens?.center ?? .zero, quad, origin, lens?.radius ?? 0, lens?.ring ?? 1, lens?.amp ?? 0,
+                 lens?.bevel ?? 1, lens?.bevelAmp ?? 0, lens?.dispersion ?? 1, lens?.echo ?? 0,
+                 lens?.bulge ?? 0, lens?.bulgeRadius ?? 1, lens?.fringe ?? .zero)
+            encoder.setFragmentBytes(&lensBytes, length: MemoryLayout.size(ofValue: lensBytes), index: 3)
+            encoder.setFragmentBytes(&smoothFlag, length: MemoryLayout<UInt32>.size, index: 4)
+            encoder.setFragmentBytes(&range, length: MemoryLayout<SIMD4<Float>>.size, index: 5)
+        }
         encoder.setFragmentTexture(CVMetalTextureGetTexture(luma), index: 0)
         encoder.setFragmentTexture(CVMetalTextureGetTexture(chroma), index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -1018,15 +1149,32 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         let enqueued = frame.enqueued
         let decoded = frame.decoded
         let submitted = CACurrentMediaTime()
-        let sampleID = frame.sampleID
+        let sampleID = traceSampleID
         let transitMS = frame.transitMS
+        if !replay {
+            DevTrace.shared?.fill(.client, wts: sampleID) {
+                $0.dreq = TraceFrame.nanos(seconds: drawableRequested)
+                $0.dacq = TraceFrame.nanos(seconds: drawableAcquired)
+                $0.d11 = TraceFrame.nanos(seconds: submitted)
+            }
+        }
         #if !targetEnvironment(simulator)
         // A redraw through the glass ring is not a new picture: it stays out of the latency
         // meter and the reveal's picture-ready check.
         if !replay { drawable.addPresentedHandler { [weak self] shown in
             let time = shown.presentedTime
+            // presentedTime is 0 when the drawable never reached the glass.
+            DevTrace.shared?.fill(.client, wts: sampleID, done: .presented) {
+                if time > 0 {
+                    $0.d13 = TraceFrame.nanos(seconds: time)
+                    $0.shown = .yes
+                } else {
+                    $0.shown = .no
+                    if $0.drop == .none { $0.drop = .replacedBeforeShown }
+                }
+            }
             guard let self, time >= submitted,
-                  self.lock.withLock({ self.generation == renderGeneration }) else { return }
+                  self.lock.withLock({ self.frameCache.generation == renderGeneration }) else { return }
             let timing = PresentationTiming(total: time - enqueued, decode: decoded - enqueued,
                                             readyToSubmit: submitted - decoded,
                                             drawableWait: drawableAcquired - drawableRequested,
@@ -1037,17 +1185,34 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                                        timing.readyToSubmit * 1000, timing.submitToGlass * 1000))
             }
             self.trace(sampleID, "presented at=\(time)")
+            if let metrics = DevMetrics.shared { self.recordPresented(sampleID: sampleID, at: time, timing: timing, metrics: metrics) }
             self.notePresented(at: time, timing: timing)
         } }
         #else
         _ = (enqueued, decoded, submitted, sampleID, transitMS, drawableAcquired, drawableRequested)
         #endif
-        commands.present(drawable)
-        if !replay { lock.withLock { lastSubmittedAt = submitted } }
+        if presentPacingEnabled && !replay {
+            commands.present(drawable, afterMinimumDuration: Self.presentMinimumDuration(refreshHz: refreshHz))
+        } else {
+            commands.present(drawable)
+        }
+        if !replay {
+            lock.withLock {
+                if frameCache.shouldCommit(renderGeneration: renderGeneration) {
+                    lastSubmittedAt = submitted
+                }
+            }
+        }
         commands.addCompletedHandler { [weak self] completed in
             _ = (luma, chroma) // keep textures alive until done
             let start = completed.gpuStartTime
             let end = completed.gpuEndTime
+            if !replay {
+                DevTrace.shared?.fill(.client, wts: sampleID, done: .gpu) {
+                    $0.g0 = TraceFrame.nanos(seconds: start)
+                    $0.g1 = TraceFrame.nanos(seconds: end)
+                }
+            }
             guard let self else { return }
             if completed.status == .error { self.trace(sampleID, "gpu-failed") }
             guard start > 0, end >= start else { return }
@@ -1055,9 +1220,15 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
                 // Limit samples if commands complete but presentation callbacks stop.
                 if self.gpuTimes.count < 1024 { self.gpuTimes.append(end - start) }
             }
+            DevMetrics.shared?.sample("present.gpu_ms", (end - start) * 1000)
         }
-        guard lock.withLock({ !backgrounded && generation == renderGeneration }) else {
+        guard lock.withLock({ frameCache.shouldCommit(renderGeneration: renderGeneration) }) else {
             trace(sampleID, "render-superseded")
+            if !replay, let trace = DevTrace.shared {
+                // Lock order: renderer lock, then the trace lock; never the reverse.
+                let reason: TraceFrame.Drop = lock.withLock({ frameCache.backgrounded }) ? .backgrounded : .renderSuperseded
+                trace.fill(.client, wts: sampleID, finish: true) { $0.drop = reason }
+            }
             return
         }
         trace(sampleID, "render-submit")
@@ -1104,6 +1275,53 @@ final class MetalVideoRenderer: VideoSink, @unchecked Sendable {
         }
         return SIMD2(dx, dy)
     }
+
+    /// Dev metrics for one picture on the glass (presented handler). The host
+    /// timestamp in `sampleID` plus the clock offset gives Mac send -> glass.
+    /// Previous picture on the glass: (glass time, host send timestamp).
+    private let devLastPresented = OSAllocatedUnfairLock<(glass: CFTimeInterval, sent: Int64)>(initialState: (0, 0))
+    private func recordPresented(sampleID: Int64, at time: CFTimeInterval, timing: PresentationTiming, metrics: DevMetrics) {
+        metrics.count("present.frames")
+        metrics.sample("present.enqueue_to_glass_ms", timing.total * 1000)
+        metrics.sample("present.decode_ms", timing.decode * 1000)
+        metrics.sample("present.ready_to_submit_ms", timing.readyToSubmit * 1000)
+        metrics.sample("present.drawable_wait_ms", timing.drawableWait * 1000)
+        metrics.sample("present.submit_to_glass_ms", timing.submitToGlass * 1000)
+        let previous = devLastPresented.withLock { last -> (glass: CFTimeInterval, sent: Int64) in
+            defer { if time > last.glass { last = (time, sampleID) } }
+            return last
+        }
+        if previous.glass > 0, time > previous.glass, time - previous.glass < 1 {
+            let interval = (time - previous.glass) * 1000
+            metrics.sample("present.interval_ms", interval)
+            // A still screen sends few frames, so the gap alone says nothing. Compare
+            // with the gap at which the Mac sent them: what the trip added is jitter,
+            // and more than half a refresh period of it is a hitch.
+            let sentGap = Double(sampleID &- previous.sent) / 1e6
+            if previous.sent > 0, sentGap > 0, sentGap < 1000 {
+                let added = interval - sentGap
+                metrics.sample("present.added_jitter_ms", added)
+                let fps = Self.streamRefreshHz.withLock { $0 }
+                if added > 500 / Double(max(fps, 1)) { metrics.count("present.hitches") }
+            }
+        }
+        let glassLocal = UInt64(max(time, 0) * 1e9)
+        let sentToGlass = metrics.onPeerClock(glassLocal).map { Double($0 &- sampleID) / 1e6 }
+        if let sentToGlass, sentToGlass > -50, sentToGlass < 5000 { metrics.sample("e2e.sent_to_glass_ms", sentToGlass) }
+        if sampleID > 0, DevMetrics.isFrameSampled(UInt64(sampleID)) {
+            var fields: [String: Any] = [
+                "stage": "glass", "glass_local_ns": glassLocal,
+                "enqueue_to_glass_ms": timing.total * 1000, "decode_ms": timing.decode * 1000,
+                "ready_to_submit_ms": timing.readyToSubmit * 1000, "drawable_wait_ms": timing.drawableWait * 1000,
+                "submit_to_glass_ms": timing.submitToGlass * 1000,
+            ]
+            if let sentToGlass { fields["sent_to_glass_ms"] = sentToGlass }
+            metrics.frame(hostTimestampNanos: UInt64(sampleID), fields)
+        }
+    }
+
+    /// Stream refresh rate from the Mac's stream config, for hitch detection (dev metrics).
+    static let streamRefreshHz = OSAllocatedUnfairLock<Int>(initialState: 60)
 
     /// Logs every 5 s: frames that reached the glass, and how long from
     /// "handed to the renderer" to "on the glass" (decode + GPU + vsync).

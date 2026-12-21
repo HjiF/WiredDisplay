@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import CoreServices
+#endif
 
 /// Constants and safe filename/path utilities for Quick File Send (iPad <-> Mac).
 public enum FileTransferSupport {
@@ -84,4 +87,28 @@ public enum FileTransferSupport {
         }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(lastErrno))
     }
+
+    #if os(macOS)
+    /// Marks a received file as downloaded, as Safari and AirDrop do, so Gatekeeper checks an app
+    /// or script from the iPad before it first runs (CL-003). The host calls it when the file is
+    /// created, before any byte is written, and refuses the transfer when it throws.
+    public static func markAsDownloaded(_ url: URL, agentName: String = "WiredDisplay") throws {
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: agentName,
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+        ]
+        var marked = url
+        try marked.setResourceValues(values)
+    }
+
+    /// True when the file still carries the download mark. Checked again before a transfer is
+    /// reported as saved, so a file whose mark was lost is removed instead (CL-003).
+    public static func isMarkedAsDownloaded(_ url: URL) -> Bool {
+        var fresh = url
+        fresh.removeAllCachedResourceValues()
+        guard let values = try? fresh.resourceValues(forKeys: [.quarantinePropertiesKey]) else { return false }
+        return values.quarantineProperties != nil
+    }
+    #endif
 }

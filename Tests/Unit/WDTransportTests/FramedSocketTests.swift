@@ -34,8 +34,12 @@ final class FramedSocketTests: XCTestCase {
     }
 
     private func wait(_ semaphore: DispatchSemaphore, count: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = DispatchTime.now() + 3
         for index in 0..<count {
-            XCTAssertEqual(semaphore.wait(timeout: .now() + 3), .success, "item \(index)", file: file, line: line)
+            guard semaphore.wait(timeout: deadline) == .success else {
+                XCTFail("Timed out after \(index) of \(count) items", file: file, line: line)
+                return
+            }
         }
     }
 

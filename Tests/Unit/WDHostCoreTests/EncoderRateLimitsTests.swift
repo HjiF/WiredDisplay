@@ -99,15 +99,83 @@ final class EncoderRateLimitsTests: XCTestCase {
         XCTAssertTrue(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333))
         XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: false), 3)
 
-        // Full 4:4:4 (Ultra) stays at depth 1 with sync CompleteFrames to prevent 3-frame queue buildup.
-        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 16_666_667, isFull444: true))
-        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333, isFull444: true))
-        XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: true), 1)
+        // Full 4:4:4 (Ultra) at <= 60 Hz stays at depth 1 with sync CompleteFrames to prevent queue buildup.
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 16_666_667, isFull444: true, fps: 60))
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333, isFull444: true, fps: 60))
+        XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: true, fps: 60), 1)
+
+        // Full 4:4:4 (Ultra) at > 60 Hz (120 Hz ProMotion) pipelines up to depth 2 during continuous motion,
+        // while still flushing synchronously on isolated/slow frames (>= 25 ms gap).
+        XCTAssertTrue(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 8_333_333, isFull444: true, fps: 120))
+        XCTAssertTrue(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 16_666_667, isFull444: true, fps: 120))
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: nil, isFull444: true, fps: 120))
+        XCTAssertFalse(EncoderRateLimits.shouldPipelineHEVC(sinceLastSubmitNanos: 25_000_000, isFull444: true, fps: 120))
+        XCTAssertEqual(EncoderRateLimits.maxInFlightEncode(isFull444: true, fps: 120), 2)
 
         // Idle flush delay stays safely above one frame interval at both 60 Hz and 120 Hz.
         XCTAssertGreaterThan(EncoderRateLimits.hevcIdleFlushDelay(fps: 60), 1.0 / 60.0)
         XCTAssertGreaterThan(EncoderRateLimits.hevcIdleFlushDelay(fps: 120), 1.0 / 120.0)
         XCTAssertEqual(EncoderRateLimits.hevcIdleFlushDelay(fps: 60), 0.022, accuracy: 0.0001)
         XCTAssertEqual(EncoderRateLimits.hevcIdleFlushDelay(fps: 120), 0.012, accuracy: 0.0001)
+    }
+
+    func testUnpaced444USBLaneGate() {
+        // 60 Hz: Landscape, Portrait, More/Most Space, iPad 11"/mini, and USB-2 80 Mbps all qualify (P1-344).
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 2732, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 2048, height: 2732, bitrateMbps: 200
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 2388, height: 1668, bitrateMbps: 110
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 2266, height: 1488, bitrateMbps: 80
+        ))
+        // 120 Hz ProMotion (Discussion #5 / K-092): iPad Pro 13"/11" at 110, 160, and 200 Mbps all qualify.
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2752, height: 2064, bitrateMbps: 160
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2752, height: 2064, bitrateMbps: 200
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2752, height: 2064, bitrateMbps: 110
+        ))
+        XCTAssertTrue(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2420, height: 1668, bitrateMbps: 160
+        ))
+        // Non-10-bit, Wi-Fi, < 60 Hz, invalid dimensions, or low bitrate (< 80 Mbps) stay off.
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: false, wifi: false, fps: 60, width: 2732, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: false, wifi: false, fps: 120, width: 2752, height: 2064, bitrateMbps: 160
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: true, fps: 60, width: 2732, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: true, fps: 120, width: 2752, height: 2064, bitrateMbps: 160
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 30, width: 2732, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 0, width: 2732, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 0, height: 2048, bitrateMbps: 200
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2752, height: 0, bitrateMbps: 160
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 60, width: 2732, height: 2048, bitrateMbps: 60
+        ))
+        XCTAssertFalse(EncoderRateLimits.useUnpaced444USBLane(
+            tenBit: true, wifi: false, fps: 120, width: 2752, height: 2064, bitrateMbps: 60
+        ))
     }
 }

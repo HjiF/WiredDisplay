@@ -176,3 +176,44 @@ Keep the reproducible scripts in `scripts/bench/`. Never fabricate a measurement
 | BENCH-M0-01 | Ultra-lane encode p50 by content cadence and frame size, from the host log `lanes:` lines | `M0_BASELINE.md` §6 (awk over `~/Library/Logs/WiredDisplayHost*.log`) | Run 2026-11-29 |
 | BENCH-M0-02 | Isolated HEVC 4:4:4 10-bit encode latency vs submit interval and `CompleteFrames` | `scripts/bench/vtbench-444.swift` | Run 2026-11-29 |
 | BENCH-M1-01 | Live A/B of the Ultra lane at 30 vs 60 fps content, with capture, convert and encode split | To write (BN-01) | Not run |
+
+## 13. Development telemetry (DevMetrics and DevTrace)
+
+Development builds measure themselves. This is evidence for diagnosis and A/B runs, not a benchmark result on its own.
+
+- **DevMetrics** (P1-334): one JSON line per second per side, with sampled frames (1 in 30). Files: `~/Library/Logs/WiredDisplayHost.metrics.jsonl`, iPad `Documents/client.metrics.jsonl`.
+- **DevTrace** (TELEMETRY_P0 v4.1): one record for **every** frame, on whenever DevMetrics is on. Switch it off with the `WDDevTrace` default set to `NO` (host also `--dev-trace off`). Folders: `~/Library/Logs/WiredDisplayHost.trace/`, iPad `Documents/trace/`.
+
+### Clock and join
+
+- All trace times are `CLOCK_UPTIME_RAW` nanoseconds. `CACurrentMediaTime`, `presentedTime` and `gpuStartTime` use the same base; each session writes a `clock_check` event with the measured difference.
+- The join key is `wts`, the host send time, which is also `FrameHeader.timestampNanos` and the iPad's sample ID.
+- The iPad writes `clock` events with `off` (host = iPad + `off`) and `offs` (spread of the ping samples). `off` is the largest ping sample, so `d6->d8` reads low by the shortest one-way trip. Treat `d6->d8` as loose when `offs` is above 2 ms.
+
+### Frame fields
+
+| field | side | meaning |
+|---|---|---|
+| d1 | Mac | frame delivered by ScreenCaptureKit |
+| d2, d3 | Mac | GPU conversion start and end |
+| d4, d5 | Mac | encoder submit and output |
+| d6 (= wts) | Mac | handed to the send queue |
+| d7 | Mac | socket write finished (`w` line) |
+| d8 | iPad | frame received |
+| d9, d10 | iPad | decoder submit and decoded |
+| dreq, dacq | iPad | drawable requested and acquired |
+| d11 | iPad | render command buffer committed |
+| g0, g1 | iPad | render GPU start and end |
+| d13 | iPad | on the glass (`presentedTime`) |
+
+Also: `lane`, `key`, `replay`, `bytes`, `dirty`, `cap_pts`, `qd` (send queue depth), `path` (metal or layer), `shown`, and `drop`. A drop reason is one the pipeline already has: `conversion_failed`, `encoder_failed`, `lane_superseded`, `send_rejected`, `send_need_keyframe`, `decode_failed`, `decode_rejected`, `decode_superseded`, `decode_stale`, `no_drawable`, `render_failed`, `render_superseded`, `replaced_before_shown`, `backgrounded`, or `evicted` (the trace's own table was full). An open iPad frame is written after 2 s even if a step never came.
+
+### Storage budget
+
+Parts of 8 MB, the oldest deleted first, never more than: Mac 4 GB, iPad 3 GB, 14 days. Recording pauses (`storage_low`) when free space is below max(20 GB, 10 %) on the Mac or max(10 GB, 10 %) on the iPad, and resumes 2 GB above that. Only files named like a trace part are ever deleted. Raising these limits needs the owner.
+
+### Report
+
+`scripts/metrics-report.py --trace` (with `--pull`, it also copies `Documents/trace`) reports: the join rate, a waterfall of every stage with n/p50/p95/p99/max, fps per 5 s window, encodes longer than one frame interval, hitches, drops by reason, a split by Mac power state, and the trace size per hour. `--baseline-session` adds the baseline's p50 and p95.
+
+A **hitch** is a frame whose gap on the glass exceeds the Mac's send gap for the same pair of frames by more than half a refresh period. A still screen, where the Mac sends less often, is therefore not a hitch. Each hitch names the stage furthest above its median and the events from 2 s before to 1 s after.

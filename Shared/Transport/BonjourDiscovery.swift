@@ -1,21 +1,27 @@
 import Foundation
 import Network
+import WDSession
 
 /// One WiredDisplay receiver discovered over Bonjour (`_wireddisplay._tcp`).
 public struct BonjourPeer: Sendable, Equatable, Hashable {
     public let id: String
     public let name: String
     public let fingerprintPrefix: String?
+    /// Version 2 rotating tag and its nonce (CL-005); nil from version 1 receivers.
+    public let identityTag: String?
+    public let tagNonce: String?
     public let endpoint: NWEndpoint
     /// The direct Mac-iPad link (AWDL, as Sidecar uses) when Bonjour found
     /// the iPad on it: one hop through the air instead of two via the router.
     public let directInterface: NWInterface?
 
     public init(id: String, name: String, fingerprintPrefix: String?, endpoint: NWEndpoint,
-                directInterface: NWInterface? = nil) {
+                directInterface: NWInterface? = nil, identityTag: String? = nil, tagNonce: String? = nil) {
         self.id = id
         self.name = name
         self.fingerprintPrefix = fingerprintPrefix
+        self.identityTag = identityTag
+        self.tagNonce = tagNonce
         self.endpoint = endpoint
         self.directInterface = directInterface
     }
@@ -25,6 +31,12 @@ public struct BonjourPeer: Sendable, Equatable, Hashable {
     public static func isDirect(_ interface: NWInterface) -> Bool {
         let n = interface.name
         return n.hasPrefix("awdl") || n.hasPrefix("llw") || n.hasPrefix("nan")
+    }
+
+    /// True when this receiver advertises the version 2 tag of `identityKey`.
+    public func isIdentity(_ identityKey: [UInt8]) -> Bool {
+        guard let identityTag, let tagNonce else { return false }
+        return BonjourIdentityTag.matches(tag: identityTag, nonce: tagNonce, identityKey: identityKey)
     }
 
     public func endpoint(via interface: NWInterface?) -> NWEndpoint {
@@ -62,17 +74,20 @@ public final class BonjourBrowser: @unchecked Sendable {
             for result in results {
                 guard case .service(let name, _, _, let endpointIface) = result.endpoint else { continue }
                 var fpPrefix: String?
+                var tag: String?
+                var nonce: String?
                 if case .bonjour(let txt) = result.metadata {
                     fpPrefix = txt["id"]
+                    if let t = txt["t"], let n = txt["n"], !t.isEmpty, !n.isEmpty { tag = t; nonce = n }
                 }
-                let id = fpPrefix ?? name
+                let id = tag ?? fpPrefix ?? name
                 let direct = result.interfaces.first(where: BonjourPeer.isDirect)
                     ?? (endpointIface.flatMap { BonjourPeer.isDirect($0) ? $0 : nil })
                 // A receiver may be reported on both paths. Keep its direct
                 // interface even when the router result is enumerated last.
                 if byID[id] == nil || direct != nil {
                     byID[id] = BonjourPeer(id: id, name: name, fingerprintPrefix: fpPrefix, endpoint: result.endpoint,
-                                           directInterface: direct)
+                                           directInterface: direct, identityTag: tag, tagNonce: nonce)
                 }
             }
             var found = Array(byID.values)

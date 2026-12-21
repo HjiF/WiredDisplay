@@ -40,9 +40,11 @@ public final class FrameRateMeter: @unchecked Sendable {
             s.count += 1
             s.bytes += bytes
             let elapsed = Double(now &- s.windowStart) / 1_000_000_000
-            guard elapsed >= window, s.count > 1 else { return nil }
+            guard elapsed >= window, !s.gaps.isEmpty else { return nil }
             let sorted = s.gaps.sorted()
-            let report = Report(fps: Double(s.count - 1) / elapsed,
+            // Count intervals, not ticks: after a reset the window starts at the
+            // last tick, so each later tick adds one interval (CR-001).
+            let report = Report(fps: Double(s.gaps.count) / elapsed,
                                 maxGapMs: sorted.last ?? 0,
                                 p95GapMs: sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))],
                                 gapsOver25Ms: sorted.filter { $0 > 25 }.count,

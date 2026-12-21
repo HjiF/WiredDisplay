@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "WDAudioClientPolicyBridge.h"
+#include "WDAdminReasonBridge.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -54,7 +54,7 @@ help most. A report that something failed is as useful as one that it worked.
 | Feature | What it needs |
 |---|---|
 | Ultra and Pro quality | An iPad that decodes the format fast enough. The Mac steps down if it cannot. |
-| Mac sound on the iPad, iPad microphone | The optional audio driver and the Microphone permission |
+| Mac sound on the iPad, iPad microphone | The optional audio driver and the Microphone permission. The standard HAL audio driver supports macOS 14 and later. The optional AudioDriverKit system extension requires `WiredDisplayHost.app` in `/Applications` and has only been tested by the developer on current macOS (not yet tested on macOS 14, standard non-admin accounts, or MDM-managed Macs; keep the standard HAL driver on those setups). |
 | iPad camera as a webcam | The optional camera extension, with the Mac app in `/Applications`. FaceTime, Zoom, Teams and WhatsApp were tested with the previous camera path, not yet with the built-in extension. |
 | Touch ID / Face ID approval | An optional administrator install, and an iPad with Touch ID or Face ID. Your Mac password keeps working. |
 | Apple Pencil pressure | A Pencil that has it. Pressure has not been verified in every drawing app. |

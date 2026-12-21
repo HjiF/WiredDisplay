@@ -24,13 +24,11 @@ GIT_INDEX_FILE="$INDEX" git read-tree main
 GIT_INDEX_FILE="$INDEX" git rm -r -q --cached --ignore-unmatch docs/evidence AndroidClient
 TREE="$(GIT_INDEX_FILE="$INDEX" git write-tree)"
 
-HITS="$(git grep -n -I -i -E "$RX" "$TREE" -- . \
-  | RX="$RX" ALLOWED="$ALLOWED" perl -ne 'my $l = $_; $l =~ s/$ENV{ALLOWED}//gi; print if $l =~ /$ENV{RX}/i' || true)"
-# Binary files (images) are checked byte for byte.
-BINARY_HITS="$(git grep -l -i -a -E "$RX" "$TREE" -- '*.png' '*.jpg' '*.icns' || true)"
-if [ -n "$HITS$BINARY_HITS" ]; then
-  echo "Personal identifiers in the public tree; nothing was published:" >&2
-  printf '%s\n%s\n' "$HITS" "$BINARY_HITS" | sed '/^$/d' >&2
+# Every path, every blob (text, binary and UTF-16), PNG text chunks and the commit message (CL-018).
+MESSAGE_FILE="$INDEX_DIR/message"
+printf '%s\n' "$MESSAGE" > "$MESSAGE_FILE"
+if ! WD_SCAN_RX="$RX" WD_SCAN_ALLOWED="$ALLOWED" scripts/scan-public-tree.sh "$TREE" "$MESSAGE_FILE"; then
+  echo "Personal identifiers in the public tree or the message, or a file that cannot be scanned; nothing was published." >&2
   exit 1
 fi
 

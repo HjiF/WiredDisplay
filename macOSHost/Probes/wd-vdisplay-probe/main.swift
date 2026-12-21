@@ -189,7 +189,9 @@ case "resize-test":
     }
     handle.invalidate()
     Thread.sleep(forTimeInterval: 0.8)
-    print(allOK ? "RESULT: ALL 5 arbitrary in-place resizes PASSED at 2.0x HiDPI!" : "RESULT: SOME resizes differed/failed")
+    // A failed resize must fail the command, not only change the text.
+    guard allOK else { fail("RESULT: some of the \(targets.count) resizes differed or failed", code: 1) }
+    print("RESULT: all \(targets.count) in-place resizes passed at 2.0x HiDPI")
 default:
     fail("unknown command \(command)", code: 64)
 }

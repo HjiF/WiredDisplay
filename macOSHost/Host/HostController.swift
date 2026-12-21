@@ -177,6 +177,15 @@ final class HostController: @unchecked Sendable {
     /// and Bonjour Wi-Fi peers already owned by another controller.
     var claimedUSBSerials: (@Sendable () -> Set<String>)?
     var activePeerFingerprints: (@Sendable () -> Set<String>)?
+
+    /// Recognises a version 2 Bonjour receiver that another controller already serves: the rotating
+    /// tag is matched against the identity keys of those paired iPads (CL-005).
+    private func servedElsewhere(_ fingerprints: Set<String>) -> (BonjourPeer) -> Bool {
+        guard !fingerprints.isEmpty, let paired = try? trust.peersStrict() else { return { _ in false } }
+        let keys = paired.filter { fingerprints.contains($0.fingerprint) }.map(\.identityKey)
+        guard !keys.isEmpty else { return { _ in false } }
+        return { peer in keys.contains { peer.isIdentity($0) } }
+    }
     func wakeRunLoop() { runLoopWake.signal() }
     /// Connected iPad's Secure Enclave P-256 public key (65 bytes X9.63), if enrolled for PAM.
     private let biometricKeyLock = OSAllocatedUnfairLock<[UInt8]?>(initialState: nil)
@@ -400,6 +409,7 @@ final class HostController: @unchecked Sendable {
     struct SessionStatus: Sendable {
         var iPadName: String?
         var iPadModel: String?
+        var iPadProductType: String?
         var pixelSize: String?
         var pointSize: String?
         var displaySpace: VirtualDisplayController.Space?
@@ -423,6 +433,12 @@ final class HostController: @unchecked Sendable {
         var iPadBatteryCharging = false
         var isExtendedDisplay = false
         var displayPosition: DisplayPosition?
+        var displayPlacement: DisplayPlacement?
+        var isMirroringMainDisplay = false
+        var canMirrorMainDisplay = false
+        var mirrorOptimizeTarget: VirtualDisplayController.MirrorOptimize = .mac
+        var mainDisplaySize: CGSize?
+        var virtualDisplaySize: CGSize?
         var liveFPS: Double = 0
         var liveEncodeP50Ms: Double = 0
         var videoDropped: Int = 0
@@ -834,6 +850,7 @@ final class HostController: @unchecked Sendable {
             state.learned.formUnion(next.subtracting(state.declared))
         }
         Log.warn("iPad cannot decode \(current.chroma.rawValue) \(current.tenBit ? 10 : 8)-bit; limiting session to \(next.summary)")
+        DevTrace.shared?.event("decode_limit", to: next.summary)
         videoQueue.async { [self] in
             do { try restartEncoding() } catch {
                 Log.warn("format step-down failed: \(error)")
@@ -1056,6 +1073,7 @@ final class HostController: @unchecked Sendable {
 
     /// Main queue, from PowerMonitor (every controller of the fleet).
     func powerChanged(from old: PowerState, to new: PowerState) {
+        DevTrace.shared?.event("power", from: "\(old)", to: "\(new)")
         if old.allowsInput && !new.allowsInput {
             // Nothing stays held while the Mac is locked, asleep or switched
             // away; the injector also drops every event until input is allowed.
@@ -1358,7 +1376,8 @@ final class HostController: @unchecked Sendable {
                 var peers = DeviceClaimFilter.filterWiFiPeers(
                     bonjour?.peers ?? [],
                     fingerprintPrefix: \.fingerprintPrefix,
-                    activePeerFingerprints: activeFingerprints
+                    activePeerFingerprints: activeFingerprints,
+                    isActive: servedElsewhere(activeFingerprints)
                 )
                 if !peers.isEmpty {
                     onState(.connecting)
@@ -1380,10 +1399,12 @@ final class HostController: @unchecked Sendable {
                             break
                         }
                         _ = runLoopWake.wait(timeout: .now() + 0.1)
+                        let nowActive = activePeerFingerprints?() ?? []
                         peers = DeviceClaimFilter.filterWiFiPeers(
                             bonjour?.peers ?? [],
                             fingerprintPrefix: \.fingerprintPrefix,
-                            activePeerFingerprints: activePeerFingerprints?() ?? []
+                            activePeerFingerprints: nowActive,
+                            isActive: servedElsewhere(nowActive)
                         )
                     }
                     guard !newUSBAppeared, !isStopping, !systemAsleep.withLock({ $0 }), transportMode == mode else { continue }
@@ -1834,6 +1855,8 @@ final class HostController: @unchecked Sendable {
             let notifyEnd = onBrightnessChange
             DispatchQueue.main.async { notifyEnd?(nil) }
             Log.info("session cleaned up (\(socket.transportKind.rawValue)): \(endReason.withLock { $0 })")
+            DevMetrics.shared?.endSession(["reason": endReason.withLock { $0 }])
+            DevTrace.shared?.endSession(socket.sessionID)
             connectionCode.withLock { $0 = nil }
         }
 
@@ -1842,6 +1865,9 @@ final class HostController: @unchecked Sendable {
         if isStopping || socket.isClosed { throw SessionError.closedDuringSetup }
         guard let peer = queue.sync(execute: { verifiedPeer }) else { throw SessionError.notAuthenticated }
         Log.info("iPad authenticated over \(socket.transportKind.rawValue): key \(peer.fingerprint), pairing code \(peer.pairingCode)")
+        DevMetrics.shared?.beginSession(socket.sessionID, ["transport": socket.transportKind.rawValue])
+        DevMetrics.shared?.setContext("transport", socket.transportKind.rawValue)
+        DevTrace.shared?.beginSession(socket.sessionID, meta: HostDevMetrics.traceMeta(transport: socket.transportKind))
         if let wifi = socket as? NWFramedConnection {
             let direct = wifi.isPeerToPeer
             sessionStatus.withLock { $0.wifiDirect = direct }
@@ -1934,6 +1960,7 @@ final class HostController: @unchecked Sendable {
         sessionStatus.withLock {
             $0.iPadName = name
             $0.iPadModel = identity.modelName
+            $0.iPadProductType = identity.productType
         }
         Log.info("iPad identity: model \(identity.productType ?? "unknown") (\(identity.modelName ?? "-"))")
         let iPadProfile = IPadSpeakerProfile.classify(modelIdentifier: identity.productType, modelName: identity.modelName)
@@ -1968,7 +1995,9 @@ final class HostController: @unchecked Sendable {
             Log.info("unknown iPad over \(transport.rawValue) (key \(peer.fingerprint)) refused: pair over USB-C first")
             throw SessionError.pairOverUSBFirst
         }
-        if TrustStore.pairsWithoutAsking(overUSB: transport == .usb, hasPeers: !trust.peers.isEmpty,
+        // An unreadable list counts as "has peers", so it never pairs without asking (CL-002).
+        let hasPeers = (try? trust.peersStrict()).map { !$0.isEmpty } ?? true
+        if TrustStore.pairsWithoutAsking(overUSB: transport == .usb, hasPeers: hasPeers,
                                          needsConfirmation: trust.pairingNeedsConfirmation) {
             try trust.trust(peer.identityKey, name: "iPad")
             Log.info("no iPad paired yet: paired this USB-C iPad on first use (key \(peer.fingerprint), code \(peer.pairingCode))")
@@ -2048,22 +2077,49 @@ final class HostController: @unchecked Sendable {
             config.pointWidth = UInt32(source.width.rounded())
             config.pointHeight = UInt32(source.height.rounded())
         }
-        if captureID != displayID {
-            Log.info("WiredDisplay is mirroring display \(captureID) (\(source.size)); capturing that display")
-        } else if pipeline.display.isExtendedDisplay {
-            if let savedPos = Self.rememberedPosition(for: sessionDeviceSerial) {
-                pipeline.display.setPosition(savedPos)
+        let geom = pipeline.display.displayGeometry()
+        if pipeline.display.isMirroringMainDisplay || captureID != displayID {
+            let mirroringMain = pipeline.display.isMirroringMainDisplay
+            let mirrorOpt = pipeline.display.mirrorOptimizeTarget
+            let canMirror = pipeline.display.canMirrorMainDisplay
+            Log.info("WiredDisplay is mirroring (capture display \(captureID), \(source.size), optimize=\(mirrorOpt.rawValue))")
+            sessionStatus.withLock {
+                $0.isExtendedDisplay = false
+                $0.displayPosition = nil
+                $0.displayPlacement = nil
+                $0.isMirroringMainDisplay = mirroringMain
+                $0.mirrorOptimizeTarget = mirrorOpt
+                $0.canMirrorMainDisplay = canMirror
+                $0.mainDisplaySize = geom?.mainSize
+                $0.virtualDisplaySize = geom?.virtualSize
             }
-            let pos = pipeline.display.currentPosition()
+        } else if pipeline.display.isExtendedDisplay {
+            if let savedPlacement = Self.rememberedPlacement(for: sessionDeviceSerial) {
+                pipeline.display.setPlacement(savedPlacement)
+            }
+            let placement = pipeline.display.currentPlacement()
+            let canMirror = pipeline.display.canMirrorMainDisplay
             sessionStatus.withLock {
                 $0.isExtendedDisplay = true
-                $0.displayPosition = pos
+                $0.displayPosition = placement?.edge
+                $0.displayPlacement = placement
+                $0.isMirroringMainDisplay = false
+                $0.mirrorOptimizeTarget = .mac
+                $0.canMirrorMainDisplay = canMirror
+                $0.mainDisplaySize = geom?.mainSize
+                $0.virtualDisplaySize = geom?.virtualSize
             }
             if Self.bothSpeakersFollowDisplay { updateBothSpeakers() }
         } else {
             sessionStatus.withLock {
                 $0.isExtendedDisplay = false
                 $0.displayPosition = nil
+                $0.displayPlacement = nil
+                $0.isMirroringMainDisplay = false
+                $0.mirrorOptimizeTarget = .mac
+                $0.canMirrorMainDisplay = false
+                $0.mainDisplaySize = geom?.mainSize
+                $0.virtualDisplaySize = geom?.virtualSize
             }
         }
 
@@ -2174,12 +2230,32 @@ final class HostController: @unchecked Sendable {
         }
         // Diagnostics for stutter: capture cadence vs encoded output.
         let captureMeter = FrameRateMeter(), encodeMeter = FrameRateMeter()
+        let captureCadence = HostDevMetrics.Cadence(interval: "cap.interval_ms", frames: "cap.frames")
         // Frames from this session only, and only ones the transport accepted (CR-015).
         let firstFrameGeneration = firstFrameSentLock.withLock { $0.generation }
         let onUnit: @Sendable (SampleBuffers.EncodedFrame, UInt64) -> Void = { [weak self, weak socket] unit, sent in
-            guard let self, let socket else { return }
+            guard let self, let socket else {
+                DevTrace.shared?.fill(.host, wts: TraceFrame.nanos(sent), finish: true) { $0.drop = .sendRejected }
+                return
+            }
             if let report = encodeMeter.tick(bytes: unit.annexB.count) { Log.info("video encoded: \(report)") }
             let sendResult = socket.sendVideo(unit.annexB, isKeyframe: unit.isKeyframe, timestampNanos: sent)
+            if let trace = DevTrace.shared {
+                // Read before taking the trace lock: the transport takes its own.
+                let queued = Int64(socket.queuedVideoFrames)
+                trace.fill(.host, wts: TraceFrame.nanos(sent), done: .sent) { frame in
+                    frame.qd = queued
+                    switch sendResult {
+                    case .queued: break
+                    case .needKeyframe: frame.drop = .sendNeedKeyframe
+                    case .closed: frame.drop = .sendRejected
+                    }
+                }
+                if sendResult == .needKeyframe { trace.event("need_keyframe") }
+            }
+            if let metrics = DevMetrics.shared {
+                HostDevMetrics.videoSent(sendResult, bytes: unit.annexB.count, queued: socket.queuedVideoFrames, metrics: metrics)
+            }
             if FrameSampling.traceEnabled {
                 Log.info("frame trace socket \(sent) \(sendResult) queued=\(socket.queuedVideoFrames) dropped=\(socket.droppedVideoFrames)")
             }
@@ -2189,9 +2265,12 @@ final class HostController: @unchecked Sendable {
                     self.encoder?.requestDropReplay()
                 }
             } else {
-                self.firstFrameSentLock.withLock {
-                    $0.frameSent(generation: firstFrameGeneration, accepted: sendResult == .queued)
+                let first = self.firstFrameSentLock.withLock { mark -> Bool in
+                    let before = mark.sent
+                    mark.frameSent(generation: firstFrameGeneration, accepted: sendResult == .queued)
+                    return !before && mark.sent
                 }
+                if first { DevTrace.shared?.event("first_frame_sent", fields: ["wts": sent]) }
             }
         }
         var codec: VideoCodec = (options.codec == .hevc && hello.codecs.contains(VideoCodec.hevc)) ? .hevc : .h264
@@ -2266,6 +2345,7 @@ final class HostController: @unchecked Sendable {
                                    bgra: captureBGRA, showsCursor: !localCursor,
                                    onFrame: { buffer, time, dirty, deliveredAt in
                                        if let report = captureMeter.tick() { Log.info("video captured: \(report)") }
+                                       if let metrics = DevMetrics.shared { captureCadence.tick(metrics) }
                                        encoder.encode(buffer, presentationTime: time, dirtyFraction: dirty, captureTime: deliveredAt)
                                    },
                                    onStop: { [weak self, weak socket] reason in
@@ -2283,6 +2363,29 @@ final class HostController: @unchecked Sendable {
             $0.encoding = "\(chroma) · \(current.tenBit ? 10 : 8)-bit"
             $0.bitrateMbps = initialBitrate
         }
+        if let metrics = DevMetrics.shared {
+            let facts: [String: Any] = [
+                "codec": codecName, "chroma": chroma, "bit_depth": current.tenBit ? 10 : 8, "fps": fps,
+                "encode_w": encodeW, "encode_h": encodeH,
+                "capture_w": Int(captureSize.width), "capture_h": Int(captureSize.height),
+                "panel_w": Int(config.pixelWidth), "panel_h": Int(config.pixelHeight),
+                "bitrate_mbps": initialBitrate,
+            ]
+            for (key, value) in facts { metrics.setContext(key, value) }
+            metrics.event("encoding-start", facts)
+        }
+        if let trace = DevTrace.shared {
+            let lane = (current.chroma == .c444 ? "444" : "420") + (current.tenBit ? "/10" : "/8")
+            for (key, value) in [("codec", codecName), ("lane", current.chroma == .hybrid ? "hybrid" : lane),
+                                 ("preset", qualityPreset?.rawValue ?? "custom")] as [(String, Any)] {
+                trace.setMeta(key, value)
+            }
+            trace.setMeta("width", encodeW)
+            trace.setMeta("height", encodeH)
+            trace.setMeta("fps_target", fps)
+            trace.event("encoder_restart", reason: "start",
+                        fields: ["codec": codecName, "width": encodeW, "height": encodeH, "fps_target": fps])
+        }
         updateCursorEcho(pipeline)
         Log.info("encoding \(codec) \(current.chroma.rawValue) \(current.tenBit ? 10 : 8)-bit, cursor \(localCursor ? "drawn on the iPad" : "in the video")")
     }
@@ -2294,11 +2397,22 @@ final class HostController: @unchecked Sendable {
         guard let pipeline = video, let socket = pipeline.socket, let hello = pipeline.hello,
               pipeline.captureID != 0 else { return }
         let captureTargetChanged = refreshCaptureTarget(pipeline)
-        // Keep Extended Display / Position state fresh when external monitors are plugged or rearranged.
+        // Keep Extended Display / Position / Mirroring state fresh when external monitors are plugged or rearranged.
         let extended = pipeline.captureID == pipeline.display.displayID && pipeline.display.isExtendedDisplay
-        let pos = extended ? pipeline.display.currentPosition() : nil
+        let placement = extended ? pipeline.display.currentPlacement() : nil
+        let pos = placement?.edge
+        let mirroringMain = pipeline.display.isMirroringMainDisplay
+        let mirrorOpt = pipeline.display.mirrorOptimizeTarget
+        let canMirror = pipeline.display.canMirrorMainDisplay
+        let geom = pipeline.display.displayGeometry()
         let posChanged: Bool = sessionStatus.withLock {
             if $0.isExtendedDisplay != extended { $0.isExtendedDisplay = extended }
+            if $0.displayPlacement != placement { $0.displayPlacement = placement }
+            if $0.isMirroringMainDisplay != mirroringMain { $0.isMirroringMainDisplay = mirroringMain }
+            if $0.mirrorOptimizeTarget != mirrorOpt { $0.mirrorOptimizeTarget = mirrorOpt }
+            if $0.canMirrorMainDisplay != canMirror { $0.canMirrorMainDisplay = canMirror }
+            if $0.mainDisplaySize != geom?.mainSize { $0.mainDisplaySize = geom?.mainSize }
+            if $0.virtualDisplaySize != geom?.virtualSize { $0.virtualDisplaySize = geom?.virtualSize }
             if $0.displayPosition != pos {
                 $0.displayPosition = pos
                 return true
@@ -2381,6 +2495,7 @@ final class HostController: @unchecked Sendable {
     /// on the command line still wins.
     private static let spacesKey = "displaySpaces"
     private static let positionsKey = "displayPositions"
+    private static let alignmentsKey = "displayAlignments"
 
     static func rememberedPosition(for device: String?) -> DisplayPosition? {
         guard let device,
@@ -2388,27 +2503,65 @@ final class HostController: @unchecked Sendable {
         return DisplayPosition(rawValue: raw)
     }
 
-    private static func rememberPosition(_ position: DisplayPosition, for device: String?) {
+    static func rememberedPlacement(for device: String?) -> DisplayPlacement? {
+        guard let edge = rememberedPosition(for: device) else { return nil }
+        let align = (UserDefaults.standard.dictionary(forKey: alignmentsKey) as? [String: Double])?[device ?? ""] ?? 0.5
+        return DisplayPlacement(edge: edge, alignment: align)
+    }
+
+    private static func rememberPlacement(_ placement: DisplayPlacement, for device: String?) {
         guard let device else { return }
-        var map = UserDefaults.standard.dictionary(forKey: positionsKey) as? [String: String] ?? [:]
-        map[device] = position.rawValue
-        UserDefaults.standard.set(map, forKey: positionsKey)
+        var posMap = UserDefaults.standard.dictionary(forKey: positionsKey) as? [String: String] ?? [:]
+        posMap[device] = placement.edge.rawValue
+        UserDefaults.standard.set(posMap, forKey: positionsKey)
+        var alignMap = UserDefaults.standard.dictionary(forKey: alignmentsKey) as? [String: Double] ?? [:]
+        alignMap[device] = placement.alignment
+        UserDefaults.standard.set(alignMap, forKey: alignmentsKey)
     }
 
     /// Moves ONLY WiredDisplay's own virtual display relative to the main display (Extended Display mode only).
     func setDisplayPosition(_ position: DisplayPosition) {
+        setDisplayPlacement(.centered(position))
+    }
+
+    /// Moves ONLY WiredDisplay's own virtual display to the requested edge + along-edge alignment.
+    func setDisplayPlacement(_ placement: DisplayPlacement, completion: (@Sendable () -> Void)? = nil) {
         videoQueue.async { [self] in
+            defer { completion?() }
             guard let pipeline = video, pipeline.display.isExtendedDisplay else {
-                sessionStatus.withLock { $0.isExtendedDisplay = false; $0.displayPosition = nil }
+                sessionStatus.withLock {
+                    $0.isExtendedDisplay = false
+                    $0.displayPosition = nil
+                    $0.displayPlacement = nil
+                }
                 return
             }
-            if pipeline.display.setPosition(position) {
-                Self.rememberPosition(position, for: sessionDeviceSerial)
+            if pipeline.display.setPlacement(placement) {
+                Self.rememberPlacement(placement, for: sessionDeviceSerial)
+                let geom = pipeline.display.displayGeometry()
                 sessionStatus.withLock {
                     $0.isExtendedDisplay = true
-                    $0.displayPosition = position
+                    $0.displayPosition = placement.edge
+                    $0.displayPlacement = placement
+                    $0.mainDisplaySize = geom?.mainSize
+                    $0.virtualDisplaySize = geom?.virtualSize
                 }
                 if Self.bothSpeakersFollowDisplay { updateBothSpeakers() }
+            }
+        }
+    }
+
+    /// Toggles mirroring between the Mac's main display and WiredDisplay's own virtual display (P-070).
+    func setMirrorMainDisplay(_ enabled: Bool, optimizeFor: VirtualDisplayController.MirrorOptimize = .mac,
+                              completion: (@Sendable () -> Void)? = nil) {
+        videoQueue.async { [self] in
+            defer { completion?() }
+            guard let pipeline = video, pipeline.display.canMirrorMainDisplay else { return }
+            if pipeline.display.setMirrorMainDisplay(enabled, optimizeFor: optimizeFor) {
+                if !enabled, let saved = Self.rememberedPlacement(for: sessionDeviceSerial) {
+                    pipeline.display.setPlacement(saved)
+                }
+                followDisplayMode()
             }
         }
     }
@@ -2819,6 +2972,14 @@ final class HostController: @unchecked Sendable {
             $0.streamingSince = nil
             $0.displaySpace = nil
             $0.displaySpaceError = false
+            $0.isExtendedDisplay = false
+            $0.displayPosition = nil
+            $0.displayPlacement = nil
+            $0.isMirroringMainDisplay = false
+            $0.canMirrorMainDisplay = false
+            $0.mirrorOptimizeTarget = .mac
+            $0.mainDisplaySize = nil
+            $0.virtualDisplaySize = nil
         }
         Log.info("video stopped")
     }
@@ -2942,11 +3103,18 @@ final class HostController: @unchecked Sendable {
             peerCapabilitiesLock.withLock { $0 = hello.codecs }
             helloArrived.signal()
         case .requestKeyframe:
+            DevTrace.shared?.event("keyframe_req", reason: "ipad")
             encoder?.requestKeyframe()
         case .ping(let value):
             send(.pong(value), on: socket)
         case .pong(let sent):
             let rtt = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- sent) / 1_000_000
+            if let metrics = DevMetrics.shared {
+                metrics.sample("net.rtt_ms", rtt)
+                metrics.gauge("tx.video_dropped_total", Double(socket.droppedVideoFrames))
+                metrics.gauge("tx.video_congestion_dropped_total", Double(socket.congestionDroppedVideoFrames))
+                metrics.gauge("tx.control_queue", Double(socket.queuedControlFrames))
+            }
             let ewma = smoothedRTTMs.map { $0 * 0.7 + rtt * 0.3 } ?? rtt
             smoothedRTTMs = ewma
             let totalDrops = socket.congestionDroppedVideoFrames
@@ -2962,6 +3130,8 @@ final class HostController: @unchecked Sendable {
                                               queueDepth: socket.queuedVideoFrames,
                                               now: now) {
                     encoder?.updateBitrate(nextMbps)
+                    DevMetrics.shared?.event("abr-bitrate", ["mbps": nextMbps, "rtt_ms": rtt, "dropped": deltaDrops])
+                    DevMetrics.shared?.setContext("bitrate_mbps", nextMbps)
                 }
                 abrController = abr
                 // Layer 2 Adaptive Stream Resolution: Wi-Fi ONLY (hard USB-C bypass).
@@ -2978,6 +3148,7 @@ final class HostController: @unchecked Sendable {
                     now: now
                    ) {
                     Log.info("Wi-Fi congestion scale tier -> \(nextTier.rawValue)%")
+                    DevTrace.shared?.event("stream_scale", to: "\(nextTier.rawValue)")
                     videoQueue.async { [self] in
                         guard let pipeline = self.video, pipeline.socket === socket, !socket.isClosed else { return }
                         pipeline.streamScaleTier = nextTier
@@ -3045,6 +3216,7 @@ final class HostController: @unchecked Sendable {
             DispatchQueue.main.async { notify?(value) }
         case .decodeFailed:
             Log.warn("iPad reports it cannot decode the video stream")
+            DevTrace.shared?.event("decode_failed", reason: "ipad")
             handleDecodeFailure(socket: socket)
         case .streamConfig, .authHello, .authProof:
             socket.close("protocol error: unexpected \(message) from client")
@@ -3141,9 +3313,18 @@ final class HostController: @unchecked Sendable {
             // first time; a different key is used only after the user approves.
             guard let peer = activePeerFingerprint else { return }
             let keyFingerprint = SecureChannel.fingerprint(key)
-            switch BiometricKeyPin.evaluate(pinned: trust.pinnedBiometricKey(fingerprint: peer), offered: key) {
+            let pinned: [UInt8]?
+            do {
+                pinned = try trust.pinnedBiometricKey(fingerprint: peer)
+            } catch {
+                // A read error is not "no key yet": never pin or use a key we cannot check.
+                Log.warn("pam: could not read the pinned iPad biometric key (\(error)); not using it")
+                biometricKeyLock.withLock { $0 = nil }
+                return
+            }
+            switch BiometricKeyPin.evaluate(pinned: pinned, offered: key) {
             case .pinFirst:
-                guard trust.pinBiometricKey(key, fingerprint: peer) else {
+                guard trust.pinFirstBiometricKey(key, fingerprint: peer) else {
                     Log.warn("pam: could not pin the iPad biometric key; not using it")
                     return
                 }
@@ -3229,6 +3410,20 @@ final class HostController: @unchecked Sendable {
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let (dest, handle) = try FileTransferSupport.createUniqueFile(in: folder, filename: name)
+                // Marked before any byte arrives, so the file is never on disk unmarked (CL-003).
+                do { try FileTransferSupport.markAsDownloaded(dest) } catch {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: dest)
+                    Log.warn("file transfer: could not mark \(dest.lastPathComponent) as downloaded, refused: \(error.localizedDescription)")
+                    sessionStatus.withLock {
+                        $0.fileTransferStatus = "Transfer refused: the file could not be marked as downloaded."
+                        $0.fileTransferProgress = nil
+                    }
+                    onFileTransferEvent?("Transfer Failed", dest.lastPathComponent, nil, nil)
+                    send(.fileAck(transferID: transferID, accepted: false,
+                                  message: "Mac could not mark the file as downloaded."), on: socket)
+                    return
+                }
                 incomingTransfer = IncomingFileTransfer(transferID: transferID, filename: dest.lastPathComponent,
                                                         totalBytes: totalBytes, destination: dest, handle: handle)
                 sessionStatus.withLock {
@@ -3296,18 +3491,18 @@ final class HostController: @unchecked Sendable {
                     send(.fileAck(transferID: transferID, accepted: false, message: reason), on: socket)
                 }
                 onFileTransferEvent?(cancelled ? "Transfer Cancelled" : "Transfer Incomplete", current.filename, nil, nil)
-            } else {
-                // Mark it as downloaded, as Safari and AirDrop do, so Gatekeeper
-                // checks an app or script from the iPad before it first runs (CL-003).
-                var quarantine = URLResourceValues()
-                quarantine.quarantineProperties = [
-                    kLSQuarantineAgentNameKey as String: "WiredDisplay",
-                    kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
-                ]
-                var marked = current.destination
-                do { try marked.setResourceValues(quarantine) } catch {
-                    Log.warn("file transfer: could not mark \(current.filename) as downloaded: \(error.localizedDescription)")
+            } else if !FileTransferSupport.isMarkedAsDownloaded(current.destination) {
+                // The download mark set at fileStart is gone: never report an unmarked file as saved (CL-003).
+                try? FileManager.default.removeItem(at: current.destination)
+                Log.warn("file transfer: \(current.filename) lost its download mark, removed")
+                sessionStatus.withLock {
+                    $0.fileTransferStatus = "Transfer refused: the file lost its download mark."
+                    $0.fileTransferProgress = nil
                 }
+                onFileTransferEvent?("Transfer Failed", current.filename, nil, nil)
+                send(.fileAck(transferID: transferID, accepted: false,
+                              message: "Mac could not keep the file marked as downloaded."), on: socket)
+            } else {
                 sessionStatus.withLock {
                     $0.fileTransferStatus = "Saved \(current.filename)"
                     $0.fileTransferProgress = nil

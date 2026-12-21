@@ -140,6 +140,22 @@ final class ClientSession: @unchecked Sendable {
     private var wifiListener: NWListener?
     private var wifiMonitor: NWPathMonitor?
     private var activeIsUSB = true
+    /// Last clock offset written to DevTrace.
+    private var lastTraceOffset: Int64?
+    /// The session this connection is tracing, if it got the trace.
+    private var traceSessionID: UInt64?
+
+    /// DevTrace `meta` facts known when a session starts.
+    private static func traceMeta(usb: Bool) -> [String: Any] {
+        var system = utsname()
+        uname(&system)
+        let model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let info = Bundle.main.infoDictionary
+        return ["app_version": info?["CFBundleShortVersionString"] as? String ?? NSNull(),
+                "build": info?["CFBundleVersion"] as? String ?? NSNull(),
+                "os": ProcessInfo.processInfo.operatingSystemVersionString,
+                "model": model, "transport": usb ? "usb" : "wifi"]
+    }
     private var connection: NWConnection?
     private var parser = FrameParser()
     private var validator: SequenceValidator?
@@ -632,6 +648,9 @@ final class ClientSession: @unchecked Sendable {
         if let options = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             options.noDelay = true
             options.enableFastOpen = false
+            // ACK every segment on the usbmuxd loopback socket too (matching wifiListener):
+            // avoids stretched ACKs stalling multi-segment 50-65 KB video frames (K-072).
+            options.disableAckStretching = true
         }
         do {
             let created = try NWListener(using: parameters)
@@ -647,6 +666,28 @@ final class ClientSession: @unchecked Sendable {
             created.start(queue: queue)
         } catch {
             ui { $0.phase = .failed("listener: \(error)") }
+        }
+    }
+
+    /// The Bonjour record: a generic name and a rotating tag that only paired Macs can match, never
+    /// the key fingerprint (CL-005).
+    private func bonjourService() -> NWListener.Service {
+        var txt = NWTXTRecord()
+        txt["v"] = BonjourIdentityTag.version
+        if let identity = try? trust.identity() {
+            let nonce = BonjourIdentityTag.randomNonce()
+            txt["n"] = nonce
+            txt["t"] = BonjourIdentityTag.tag(identityKey: Array(identity.publicKey.rawRepresentation), nonce: nonce)
+        }
+        return NWListener.Service(name: "WiredDisplay", type: "_wireddisplay._tcp", domain: nil, txtRecord: txt)
+    }
+
+    /// A new nonce every `rotationInterval` while this listener advertises.
+    private func scheduleBonjourRotation(for listener: NWListener) {
+        queue.asyncAfter(deadline: .now() + BonjourIdentityTag.rotationInterval) { [weak self, weak listener] in
+            guard let self, let listener, self.wifiListener === listener else { return }
+            listener.service = self.bonjourService()
+            self.scheduleBonjourRotation(for: listener)
         }
     }
 
@@ -671,15 +712,9 @@ final class ClientSession: @unchecked Sendable {
         parameters.includePeerToPeer = true
         do {
             let created = try NWListener(using: parameters, on: port)
-            var txt = NWTXTRecord()
-            txt["v"] = "1"
-            if let identity = try? trust.identity() {
-                let fp = SecureChannel.fingerprint(Array(identity.publicKey.rawRepresentation))
-                txt["id"] = String(fp.prefix(16))
-            }
             // A generic name: the device name (often the owner's) is not broadcast on every network.
-            created.service = NWListener.Service(name: "WiredDisplay",
-                                                 type: "_wireddisplay._tcp", domain: nil, txtRecord: txt)
+            created.service = bonjourService()
+            scheduleBonjourRotation(for: created)
             created.stateUpdateHandler = { [weak self, weak created] state in
                 guard let self, let created, self.wifiListener === created else { return }
                 ClientLog.write("wifi listener \(state)")
@@ -835,6 +870,10 @@ final class ClientSession: @unchecked Sendable {
         watchdog?.cancel()
         watchdog = nil
         guard let current = connection else { return }
+        DevMetrics.shared?.endSession(["reason": reason])
+        if let id = traceSessionID { DevTrace.shared?.endSession(id) }
+        traceSessionID = nil
+        lastTraceOffset = nil
         let endingFingerprint = trustedPeer?.fingerprint
         connection = nil
         channel = nil
@@ -908,6 +947,11 @@ final class ClientSession: @unchecked Sendable {
                                 return self.endConnection(reason: "first frame was not control", sendBye: false)
                             }
                             self.validator = SequenceValidator(sessionID: frame.header.sessionID)
+                            DevMetrics.shared?.beginSession(frame.header.sessionID)
+                            if DevTrace.shared?.beginSession(frame.header.sessionID, meta: Self.traceMeta(usb: self.activeIsUSB)) == true {
+                                self.traceSessionID = frame.header.sessionID
+                            }
+                            self.lastVideoSequence = nil
                         }
                         try self.validator?.accept(frame.header)
                         self.lastHeardUptime = ProcessInfo.processInfo.systemUptime
@@ -1033,6 +1077,19 @@ final class ClientSession: @unchecked Sendable {
                 }
                 try acceptHostHello(host, on: current)
             case .streamConfig(let streamConfig):
+                if let metrics = DevMetrics.shared {
+                    let facts: [String: Any] = ["stream_w": Int(streamConfig.pixelWidth), "stream_h": Int(streamConfig.pixelHeight),
+                                                "fps": Int(streamConfig.refreshHz), "codec": "\(streamConfig.codec)"]
+                    for (key, value) in facts { metrics.setContext(key, value) }
+                    metrics.event("stream-config", facts)
+                    MetalVideoRenderer.streamRefreshHz.withLock { $0 = Int(streamConfig.refreshHz) }
+                }
+                if let trace = DevTrace.shared {
+                    trace.setMeta("width", Int(streamConfig.pixelWidth))
+                    trace.setMeta("height", Int(streamConfig.pixelHeight))
+                    trace.setMeta("fps_target", Int(streamConfig.refreshHz))
+                    trace.setMeta("codec", "\(streamConfig.codec)")
+                }
                 guard peerHello != nil else { throw WireError.invalidValue("config before hello") }
                 guard videoActive else { return } // late config from before a pause
                 // A new point size alone (the Mac's "looks like" changed) keeps
@@ -1064,6 +1121,16 @@ final class ClientSession: @unchecked Sendable {
                 offsetSamples.append(estimate)
                 if offsetSamples.count > 8 { offsetSamples.removeFirst() }
                 clockOffset = offsetSamples.max()
+                if let metrics = DevMetrics.shared, let lo = offsetSamples.min(), let hi = offsetSamples.max() {
+                    metrics.peerClockOffsetNanos = clockOffset
+                    metrics.gauge("clock.offset_spread_ms", Double(hi &- lo) / 1e6)
+                }
+                // host = iPad + off; written when it moves by more than 0.1 ms.
+                if let trace = DevTrace.shared, let offset = clockOffset, let lo = offsetSamples.min(),
+                   lastTraceOffset.map({ abs($0 &- offset) > 100_000 }) ?? true {
+                    lastTraceOffset = offset
+                    trace.event("clock", fields: ["off": offset, "offs": offset &- lo, "samples": offsetSamples.count])
+                }
             case .brightness(let value):
                 if let apply = onBrightness { Task { @MainActor in apply(value) } }
             case .cursor(let x, let y, let visible):
@@ -1080,6 +1147,14 @@ final class ClientSession: @unchecked Sendable {
                     $0.proBitrateAvailable = available
                 }
             case .liveStats(let fpsTenths, let encodeMsTenths, let rttMsTenths, let bitrateMbps, let dropped, let transport):
+                if let metrics = DevMetrics.shared {
+                    metrics.gauge("host.fps", Double(fpsTenths) / 10)
+                    metrics.gauge("host.encode_p50_ms", Double(encodeMsTenths) / 10)
+                    metrics.gauge("host.rtt_ms", Double(rttMsTenths) / 10)
+                    metrics.gauge("host.bitrate_mbps", Double(bitrateMbps))
+                    metrics.gauge("host.video_dropped_total", Double(dropped))
+                    metrics.setContext("transport", transport)
+                }
                 ui {
                     $0.hostFPS = Double(fpsTenths) / 10.0
                     $0.hostEncodeMs = encodeMsTenths > 0 ? Double(encodeMsTenths) / 10.0 : nil
@@ -1194,12 +1269,36 @@ final class ClientSession: @unchecked Sendable {
                 requestKeyframe(on: current)
                 return
             }
+            if let metrics = DevMetrics.shared { noteVideoReceived(frame.header, bytes: frame.payload.count, metrics: metrics) }
+            if let trace = DevTrace.shared {
+                var record = TraceFrame(kind: .client)
+                record.wts = TraceFrame.nanos(frame.header.timestampNanos)
+                record.d8 = TraceFrame.nanos(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+                if renderer.usesMetal {
+                    // MetalVideoRenderer completes it (decode, draw, glass, GPU).
+                    record.path = .metal
+                    trace.open(record, needs: [.presented, .gpu])
+                } else {
+                    record.path = .layer
+                    trace.record(record)
+                }
+            }
             present(annexB: frame.payload, codec: config.codec == .hevc ? .hevc : .h264,
                     timestamp: frame.header.timestampNanos, on: current)
         case .speaker:
             guard trustedPeer != nil else { throw WireError.invalidValue("audio before pairing") }
             speakerSink.push(try AudioPacket.decode(frame.payload, expectedChannels: SessionConstants.speakerChannels))
             speakerPackets += 1
+            if let metrics = DevMetrics.shared {
+                metrics.count("audio.speaker_packets")
+                if speakerPackets % 50 == 0 {
+                    let stats = speakerSink.stats
+                    metrics.gauge("audio.speaker_underruns_total", Double(stats.underruns))
+                    metrics.gauge("audio.speaker_dropped_total", Double(stats.droppedFrames))
+                    metrics.gauge("audio.speaker_buffered_frames", Double(stats.bufferedFrames))
+                    metrics.gauge("audio.speaker_drift_corrections_total", Double(stats.driftCorrections))
+                }
+            }
             if speakerPackets == 1 || speakerPackets % 6000 == 0 { // about every 30 s
                 ClientLog.write("speaker packets received \(speakerPackets), jitter \(speakerSink.stats)")
             }
@@ -1755,7 +1854,11 @@ final class ClientSession: @unchecked Sendable {
             // Renderer switched (D-040): start the new path at a keyframe.
             renderer.flush(removingImage: false)
             format = nil
-            if !parsed.isKeyframe { requestKeyframe(on: current); return }
+            if !parsed.isKeyframe {
+                Self.traceUndecoded(timestamp, .decodeRejected)
+                requestKeyframe(on: current)
+                return
+            }
             format = try? SampleBuffers.formatDescription(codec: codec, parameterSets: parsed.parameterSets)
         }
         if renderer.isFailed {
@@ -1780,9 +1883,12 @@ final class ClientSession: @unchecked Sendable {
         let backlog = renderer.takeBacklogEvents()
         if backlog.keyframeWanted { requestKeyframe(on: current) }
         if backlog.stalls > 0 {
+            DevMetrics.shared?.event("decode-backlog-stall", ["stalls": backlog.stalls])
+            DevTrace.shared?.event("decode_limit", reason: "backlog_stall", fields: ["stalls": backlog.stalls])
             ClientLog.write("decoder behind the stream (\(backlog.stalls) stall(s)); frames dropped until a keyframe")
         }
         guard let format else {
+            Self.traceUndecoded(timestamp, .decodeRejected)
             requestKeyframe(on: current)
             countFrame(shown: false)
             return
@@ -1802,6 +1908,7 @@ final class ClientSession: @unchecked Sendable {
                 // decryption, parsing); excludes encode and the final vsync.
                 let local = Int64(bitPattern: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) &+ offset
                 let ms = Double(local &- Int64(bitPattern: timestamp)) / 1_000_000
+                DevMetrics.shared?.sample("rx.sent_to_enqueue_ms", ms)
                 transitSamples.append(ms)
                 hudTransitSamples.append(ms)
             }
@@ -1821,9 +1928,15 @@ final class ClientSession: @unchecked Sendable {
                 ClientLog.write(line)
             }
         } catch {
+            Self.traceUndecoded(timestamp, .decodeFailed)
             requestKeyframe(on: current)
             countFrame(shown: false)
         }
+    }
+
+    /// Closes the DevTrace record of a frame that never reached the decoder.
+    private static func traceUndecoded(_ timestamp: UInt64, _ reason: TraceFrame.Drop) {
+        DevTrace.shared?.fill(.client, wts: TraceFrame.nanos(timestamp), finish: true) { $0.drop = reason }
     }
 
     /// Frame counters & live HUD stats, published at most once a second
@@ -1831,6 +1944,33 @@ final class ClientSession: @unchecked Sendable {
     private var framesShown = 0, framesDropped = 0, shownInWindow = 0
     private var hudTransitSamples: [Double] = []
     private var countersPublished: TimeInterval = 0
+
+    /// Dev metrics for one received video frame; on `queue`.
+    private var lastVideoSequence: UInt64?
+    private var lastVideoArrival: UInt64 = 0
+    private func noteVideoReceived(_ header: FrameHeader, bytes: Int, metrics: DevMetrics) {
+        let now = DevMetrics.now()
+        metrics.count("rx.video_frames")
+        metrics.count("rx.video_bytes", bytes)
+        if header.flags.contains(.keyframe) { metrics.count("rx.video_keyframes") }
+        // The Mac numbers frames as it writes them, so a gap should never happen: nonzero is a transport bug.
+        if let last = lastVideoSequence, header.sequence > last + 1 {
+            metrics.count("rx.video_sequence_gap", Int(header.sequence - last - 1))
+        }
+        lastVideoSequence = header.sequence
+        if lastVideoArrival > 0, now &- lastVideoArrival < 1_000_000_000 {
+            metrics.sample("rx.arrival_interval_ms", from: lastVideoArrival, to: now)
+        }
+        lastVideoArrival = now
+        if DevMetrics.isFrameSampled(header.timestampNanos) {
+            var fields: [String: Any] = ["stage": "rx", "bytes": bytes, "seq": header.sequence,
+                                         "keyframe": header.flags.contains(.keyframe), "rx_local_ns": now]
+            if let onHost = metrics.onPeerClock(now) {
+                fields["sent_to_rx_ms"] = Double(onHost &- Int64(bitPattern: header.timestampNanos)) / 1e6
+            }
+            metrics.frame(hostTimestampNanos: header.timestampNanos, fields)
+        }
+    }
 
     private func countFrame(shown: Bool) {
         if shown { framesShown += 1; shownInWindow += 1 } else { framesDropped += 1 }
@@ -1854,6 +1994,7 @@ final class ClientSession: @unchecked Sendable {
     private func requestKeyframe(on current: NWConnection) {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastKeyframeRequestUptime > 0.5 else { return }
+        DevMetrics.shared?.count("rx.keyframe_requests")
         lastKeyframeRequestUptime = now
         send(stream: .control, payload: SessionCodec.encode(.requestKeyframe), on: current)
     }

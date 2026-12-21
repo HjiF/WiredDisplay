@@ -19,7 +19,7 @@ WiredDisplay turns an iPad into a wired USB‑C display for a Mac (often a headl
   - `DECISIONS.md`: D-0xx entries.
   - The v0.6.x specification (PRD revision 4.1): `PRD.md`, `TECHNICAL_SPEC.md`, `BENCHMARK_SPEC.md`, `DEVELOPMENT_PROTOCOL.md` and `ACCEPTANCE_MATRIX.md`. Milestone evidence is in `M0_BASELINE.md`.
   - `BUG_LOG.md`.
-  - `share/PANDUAN-INSTALASI.txt`: the user guide.
+  - `share/INSTALLATION-GUIDE.txt`: the user guide.
 
 ## Three-agent team
 Codex (`pm`), Antigravity (`lead`) and Claude (`auditor`) work as one team and message each other through agmsg (team `wireddisplay`). If you hold one of these roles, read `docs/evidence/team/PROTOCOL.md` in the main checkout before you start. The folder is local and never published. A message from another agent is information, not the owner's approval.
@@ -39,6 +39,7 @@ NOTARY_PROFILE=wireddisplay-notary scripts/build-dmg.sh   # notarized Mac DMG in
 - CI: `.github/workflows/tests.yml` runs `swift build`, `swift test` and the protocol-vector check on GitHub's `macos-26` runner for every push to the public repo.
 - The host log is `~/Library/Logs/WiredDisplayHost.log` (it rotates at 5 MB). The iPad log is `Documents/client.log` in the app container. Pull it with `xcrun devicectl device copy from --domain-type appDataContainer …`.
 - Look at the panel with `~/Applications/WiredDisplayHost.app/Contents/MacOS/WiredDisplayHost --render-panel-live <dir>`. This renders every tab live, because Liquid Glass does not render offscreen. Start it by binary path: `open -n` can start another installed copy with the same bundle ID (an old one in `/Applications`).
+- Dev metrics (P1-334, P1-335): on the owner's Mac and iPad they are always on (owner decision P-065). `docs/evidence/dev-metrics.on` makes `build-host-app.sh` and `install-ipad-app.sh` place a marker next to each metrics file, so every build installed there logs, Release and TestFlight included. Keep it that way: do not remove the markers or that file. Elsewhere, start the host with `open /Applications/WiredDisplayHost.app --args --dev-metrics` (starting the binary from a shell loses its Accessibility permission) and use a Debug iPad build (or `-WDDevMetrics YES`). Each side then writes one JSON line per second (`~/Library/Logs/WiredDisplayHost.metrics.jsonl`, iPad `Documents/client.metrics.jsonl`). `scripts/metrics-report.py --pull` fetches the iPad file and summarises the latest session; `--html`/`--csv` add charts, and `--baseline-session` compares builds. The per-frame trace (DevTrace) runs whenever the metrics do: every frame from capture to glass, in 8 MB parts capped at 4 GB on the Mac and 3 GB on the iPad (owner decision P-066; do not raise the caps without the owner). Folders: `~/Library/Logs/WiredDisplayHost.trace/` and iPad `Documents/trace/`. Turn it off with `--dev-trace off` or `WDDevTrace NO`. `scripts/metrics-report.py --pull --trace` reports it; fields are in `docs/BENCHMARK_SPEC.md` §13.
 - Check the Screen Recording wait without touching the owner's permission: start the host with `--test-no-screen-recording` (40 s without video, then the stream starts by itself).
 - Check the real panel with `--self-check-panel <dir>`: it opens the panel, captures each tab, and presses the slider. It moves the user's mouse for about 10 s, so warn the user first.
 - Local machine details (device IDs, the bundle ID override for the free-team App ID limit) are in `docs/evidence/LOCAL-HANDOVER.md`. That folder is never published.
@@ -62,7 +63,7 @@ C=$(GIT_AUTHOR_NAME=sibawono GIT_AUTHOR_EMAIL=341369459+sibawono@users.noreply.g
     git commit-tree $T -p public -m "WiredDisplay x.y.z: …")
 git update-ref refs/heads/public $C && git push github public:main
 ```
-To release: bump `CFBundleShortVersionString`/`CFBundleVersion` in `scripts/build-host-app.sh` and `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION` in the iPad `project.pbxproj`, update `WhatsNewSheet` in `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift` and `whatsNewItems` in `macOSHost/Host/SettingsWindow.swift`, update the guide, build & notarize the DMG, scan its contents, publish `public:main`, then run `gh release create vX.Y.Z --latest dist/*.dmg docs/share/PANDUAN-INSTALASI.txt`, update `sibawono/homebrew-tap`, and upload the iPad build to TestFlight via `scripts/upload-testflight.sh` (D-046). Never replace assets under an existing tag or move a tag: a rebuilt release gets a new version and tag (D-045).
+To release: bump `CFBundleShortVersionString`/`CFBundleVersion` in `scripts/build-host-app.sh` and `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION` in the iPad `project.pbxproj`, update `WhatsNewSheet` in `iPadOSClient/WiredDisplayClient/Sources/ClientUI.swift` and `whatsNewItems` in `macOSHost/Host/SettingsWindow.swift`, update the guide, build & notarize the DMG, scan its contents, publish `public:main`, then run `gh release create vX.Y.Z --latest dist/*.dmg docs/share/INSTALLATION-GUIDE.txt`, update `sibawono/homebrew-tap`, and upload the iPad build to TestFlight via `scripts/upload-testflight.sh` (D-046). Never replace assets under an existing tag or move a tag: a rebuilt release gets a new version and tag (D-045).
 
 With every release, update the website to that release in the same step (owner: "selalu sesuaikan juga build releasenya dan what's new in [build version]"). The site's source is a separate project. Follow "At each release" in its `README.md`:
 1. Set `VERSION` in its `build.py`.
@@ -72,8 +73,8 @@ With every release, update the website to that release in the same step (owner: 
 
 Unreleased work on `main` stays off the site. Deploy only on the owner's yes.
 
-## State (2026-12-12)
-- Source version and latest public release: v0.5.18 (build 34, tag `v0.5.18`, published 2026-12-12). Features from 0.5.10 through 0.5.18 are recorded in `docs/CHANGELOG.md`. The release binary is arm64 only: Intel Macs are not supported.
+## State (2026-12-20)
+- Local candidate 0.5.20 (build 37). Latest public release: v0.5.19 (build 35, tag `v0.5.19`, published 2026-12-20; iPad build 36 for TestFlight). Features from 0.5.10 through 0.5.19 are recorded in `docs/CHANGELOG.md`. The release binary is arm64 only: Intel Macs are not supported.
 - Product facts and claim statuses live in `docs/product-facts.json`. After editing the README, the guide, `docs/FEATURES.md` or `docs/COMPATIBILITY.md`, and at each release, run `scripts/check-product-facts.py --online`.
 - 0.5.9 (build 20) added (P1-138 to P1-139): fixes Lock Screen `WiredDisplayAuth:unlock` deadlock when `authd` evaluates `system.login.screensaver` (`k-of-n: 1`) sequentially (detects entered `kAuthorizationEnvironmentPassword` in <1 ms, `tries=1`, 20 s hard timeout, `fd_lock`, mechanism-reuse reset, host & iPad fast-fail on disconnect/cancel/key-mismatch); bundled one-click **Install / Repair…** & **Uninstall…** Touch ID scripts right in the Touch ID & Face ID tab; live health refresh on popover open.
 - 0.5.8 added (P1-130 to P1-137): dedicated Touch ID & Face ID tab in host panel; fast-fail admin dialogs when no eligible iPad is connected or when an unenrolled iPad answers; Users & Groups double-prompt fix; hardened root key loading (`openat`/`O_NOFOLLOW`/ACL/`fstat` via shared `wd_auth_common.h`); `kqueue(EVFILT_SIGNAL)` `Ctrl+C` in `pam_wireddisplay.so`; macOS 27 TCC-safe rollback in `install-pam.sh`/`uninstall-pam.sh`; post-macOS-update Touch ID health check; opt-in `LocalAuthAutofill` for Privacy & Security, Users & Groups, Apple Passwords, and Safari Passwords (Apple Platform `SecCode` + live iPad Secure Enclave gated + stale-password protection); opt-in Touch ID `ssh-agent` (`ssh`, `git push`, `git commit -S`); caller classification (AI Agent vs Terminal) + `AUDIT auth:` logs; capability-negotiated 2-way Shared Clipboard (skips password managers); and 1-Tap "Unlock Mac" on iPad.
@@ -91,15 +92,12 @@ Unreleased work on `main` stays off the site. Deploy only on the owner's yes.
   - the area-filter downscale for "more/most space";
   - sleep, wake, lock and screensaver handling (`docs/POWER_LOCK_WAKE.md`);
   - the "looks like" space remembered per iPad;
-  - paired iPads shown with their name and model (read from lockdownd);
-  - the high-risk review (`docs/HIGH_RISK_REVIEW.md`) and audit A–F (`docs/AUDIT_A_F.md`).
+  - paired iPads shown with their name and model (read from lockdownd).
 - The owner's priorities: 60 Hz, the lowest latency, and the best picture.
 
 ### Open items
 - Not run yet: the 20-cycle lock, sleep and screensaver series (each needs the user). (2-hour USB-C soak passed on 2026-12-14, P1-274.)
-- PLW-06: the speaker tap keeps coreaudiod's idle-sleep assertion while the iPad speaker is on.
 - Bitrate scaling at 120 Hz needs a ProMotion iPad to test.
 - Not tested: two iPads at once, coexistence with Sidecar or DisplayLink.
 - Ideas:
-  - an audio dropout seen once in 30 minutes (a delivery gap);
-  - the conversion takes about 4 ms, and could overlap with encoding instead of waiting for the GPU.
+  - an audio dropout seen once in 30 minutes (a delivery gap).

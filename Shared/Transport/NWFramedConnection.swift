@@ -12,6 +12,7 @@ public final class NWFramedConnection: FramedTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var scheduler: PendingSendScheduler
     private var framer: SessionFramer // owned exclusively by ioQueue
+    public let sessionID: UInt64
     private var parser = FrameParser()
     private var validator: SequenceValidator?
     private var closed = false
@@ -82,6 +83,7 @@ public final class NWFramedConnection: FramedTransport, @unchecked Sendable {
                 onFrame: @escaping @Sendable (Frame, NWFramedConnection) -> Void,
                 onClose: @escaping @Sendable (String) -> Void) {
         self.connection = connection
+        self.sessionID = sessionID
         self.ioQueue = DispatchQueue(label: "wireddisplay.nw.transport", qos: .userInteractive)
         self.scheduler = PendingSendScheduler(maxVideoFrames: maxVideoFrames)
         self.framer = SessionFramer(sessionID: sessionID, channel: channel,
@@ -247,8 +249,13 @@ public final class NWFramedConnection: FramedTransport, @unchecked Sendable {
                 return
             }
             wt.resume()
+            let writeStart = DevMetrics.shared == nil ? 0 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let wireBytes = wire.count
             connection.send(content: Data(wire), completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
+                if error == nil, let metrics = DevMetrics.shared {
+                    TransportMetrics.wrote(pending, bytes: wireBytes, start: writeStart, metrics: metrics)
+                }
                 self.lock.withLock {
                     self.writeTimer?.cancel()
                     self.writeTimer = nil

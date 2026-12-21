@@ -64,4 +64,18 @@ xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration "$CONFIG" -desti
   | grep -E "error:|BUILD (SUCCEEDED|FAILED)" | grep -v appintents
 xcrun devicectl device install app --device "$DEVICE" "$DERIVED/Build/Products/$CONFIG-iphoneos/$SCHEME.app" 2>&1 \
   | grep -E "bundleID|rror"
-echo "installed $SCHEME as ${BUNDLE_ID:-$BUNDLE_PREFIX.$([ "$APP" = client ] && echo client || echo transportprobe)}"
+INSTALLED_ID="${BUNDLE_ID:-$BUNDLE_PREFIX.$([ "$APP" = client ] && echo client || echo transportprobe)}"
+echo "installed $SCHEME as $INSTALLED_ID"
+# Dev metrics on this iPad for every build (P-065): a marker in the app's Documents,
+# which survives reinstalls and TestFlight updates.
+source "$(dirname "$0")/dev-metrics-optin.sh"
+if [ "$APP" = client ] && wd_dev_metrics_wanted; then
+  MARKER="$(mktemp "${TMPDIR:-/tmp}/client.metrics.on.XXXXXX")"
+  if xcrun devicectl device copy to --device "$DEVICE" --domain-type appDataContainer \
+       --domain-identifier "$INSTALLED_ID" --source "$MARKER" --destination Documents/client.metrics.on >/dev/null 2>&1; then
+    echo "dev metrics: on (Documents/client.metrics.jsonl); pull with scripts/metrics-report.py --pull"
+  else
+    echo "warning: could not place the dev metrics marker on the iPad" >&2
+  fi
+  rm -f "$MARKER"
+fi

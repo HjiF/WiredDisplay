@@ -26,7 +26,7 @@ import WDTransport
 
 /// The menu bar item and its panel (a popover with tabs and cards).
 @MainActor
-final class StatusMenu: NSObject {
+final class StatusMenu: NSObject, NSApplicationDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = GlassPopover()
     private let model = PanelModel()
@@ -412,8 +412,15 @@ final class StatusMenu: NSObject {
         s.displaySpaceError = status.displaySpaceError
         s.isExtendedDisplay = status.isExtendedDisplay
         s.displayPosition = status.displayPosition
+        s.displayPlacement = status.displayPlacement
+        s.isMirroringMainDisplay = status.isMirroringMainDisplay
+        s.canMirrorMainDisplay = status.canMirrorMainDisplay
+        s.mirrorOptimizeTarget = status.mirrorOptimizeTarget
+        s.mainDisplaySize = status.mainDisplaySize
+        s.virtualDisplaySize = status.virtualDisplaySize
         s.iPadBatteryLevel = status.iPadBatteryLevel
         s.iPadBatteryCharging = status.iPadBatteryCharging
+        s.iPadProductType = status.iPadProductType
         switch status.activeTransport {
         case .usb:
             let display = EncoderRateLimits.usbTransportDisplay(bps: status.usbLinkSpeedBps)
@@ -522,6 +529,12 @@ final class StatusMenu: NSObject {
             fleet.setDisplayPosition(position)
             self?.refresh()
         }
+        a.setDisplayPlacement = { placement in
+            fleet.setDisplayPlacement(placement)
+        }
+        a.setMirrorMainDisplay = { enabled, optimizeFor in
+            fleet.setMirrorMainDisplay(enabled, optimizeFor: optimizeFor)
+        }
         a.sendFileToiPad = { [weak self] in
             self?.pickAndSendFile(fleet: fleet)
         }
@@ -553,6 +566,16 @@ final class StatusMenu: NSObject {
             ]
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
+        a.sharePerformanceReport = { [weak self] completion in
+            guard let self else {
+                Task { @MainActor in completion(.success(nil)) }
+                return
+            }
+            let summary = PerformanceReportExporter.buildSummaryText(snapshot: self.model.snapshot)
+            Task { @MainActor in
+                PerformanceReportExporter.exportInteractive(summaryText: summary, completion: completion)
+            }
         }
         a.setBrightness = { fleet.focus?.setBrightness($0) }
         a.setQuality = { [weak self] preset in
@@ -1212,6 +1235,18 @@ final class StatusMenu: NSObject {
         showSetupAssistant()
     }
 
+    /// The app was opened again while it runs (Finder, Dock, Spotlight). Without
+    /// this nothing appeared, so a hidden menu bar icon left no way in.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        let destination = AppReopen.destination(setupAssistantOpen: setupAssistant.isOpen)
+        Log.info("opened again while running: showing \(destination)")
+        switch destination {
+        case .setupAssistant: showSetupAssistant()
+        case .settings: openSettingsWindow()
+        }
+        return false
+    }
+
     func showSetupAssistant() {
         var a = SetupActions()
         a.allowScreenRecording = {
@@ -1343,6 +1378,8 @@ func renderPanelLive(to directory: String) async {
     sample.accessibility = true
     sample.screenRecording = true
     sample.speaker = true
+    // A finished setup: the Mac's sound goes to the iPad, so no "Audio needs setup" row.
+    sample.macOutputIsIPad = true
     sample.audioDriver = AudioDriverSetup(installed: true, loaded: true, matchesBundled: true)
     if AudioExtensionManager.isBundledInCurrentApp {
         sample.audioExtensionBundled = true
@@ -1588,6 +1625,8 @@ func parseOptions() -> HostController.Options {
         case "--test-camera-cycles": _ = value() // read below, after the fleet starts
         case "--trace-keys": continue // read by BrightnessKeys
         case "--frame-trace": continue // read by FrameSampling
+        case "--dev-metrics": continue // read by DevMetrics (WDSession)
+        case "--dev-trace": _ = arguments.isEmpty ? "" : arguments.removeFirst() // read by DevTrace (WDSession)
         case "--render-panel", "--render-panel-live", "--render-setup", "--self-check-panel": _ = arguments.isEmpty ? "" : arguments.removeFirst()
         case "--power-efficient": VideoEncoder.powerEfficient = true
         case "--periodic-keyframes": VideoEncoder.periodicKeyframes = true
@@ -1696,6 +1735,7 @@ if MainActor.assumeIsolated({ AudioExtensionManager.runCLIIfRequested() }) {
 // Before anything else writes defaults: an empty domain means a new install (P-050).
 ClipboardSync.applyLaunchDefault()
 let options = parseOptions()
+HostDevMetrics.install()
 Log.info("WiredDisplayHost starting; input \(options.allowInput ? "enabled" : "disabled"), codec \(options.codec.map { "\($0)" } ?? "h264"), \(options.bitrateMbps) Mbit/s, \(options.fpsOverride.map { "\($0) fps" } ?? "refresh follows the iPad (max 120)"), colour \(options.displayP3 ? "Display P3" : "sRGB")")
 // First launch: the Setup Assistant asks for each permission in context
 // instead of a row of system prompts at launch.
@@ -1728,6 +1768,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 MainActor.assumeIsolated {
     let menu = StatusMenu()
+    app.delegate = menu
     // One controller per cabled iPad (D-041).
     let fleet = HostFleet(options: options, confirmPairing: StatusMenu.confirmPairing)
     menu.attach(fleet)

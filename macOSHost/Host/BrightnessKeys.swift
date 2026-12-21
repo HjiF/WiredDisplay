@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import WDHostCore
 
 /// Brightness keys on the Mac's keyboard -> the iPad's real screen brightness
 /// (D-033). The virtual display has no backlight, so macOS cannot dim it; this
@@ -21,16 +22,14 @@ final class BrightnessKeys: @unchecked Sendable {
     private var started = false
     private var warned = false
     private var launchObserver: NSObjectProtocol?
+    private var quitObserver: NSObjectProtocol?
+    /// BetterDisplay, MonitorControl or Lunar is running (main thread writes, tap thread reads).
+    private var otherBrightnessAppRunning = false
 
     // NX_SYSDEFINED event, subtype NX_SUBTYPE_AUX_CONTROL_BUTTONS, keys from ev_keymap.h.
     private static let systemDefined = CGEventType(rawValue: 14)!
     private static let auxControlButtons: Int16 = 8
     private static let brightnessUp = 2, brightnessDown = 3
-    /// Key codes third-party keyboards send for display brightness (HID
-    /// consumer "Display Brightness Increment/Decrement", plus F1=122 / F2=120
-    /// from compact keyboards like Fn+1 / Fn+2).
-    private static let brightnessUpKeyCode: Int64 = 144, brightnessDownKeyCode: Int64 = 145
-    private static let f1KeyCode: Int64 = 122, f2KeyCode: Int64 = 120
     /// `--trace-keys`: log system-defined events and function-key presses
     /// (never letters or digits) for 10 min, to see what a keyboard sends.
     static let tracing = CommandLine.arguments.contains("--trace-keys")
@@ -75,23 +74,43 @@ final class BrightnessKeys: @unchecked Sendable {
     }
 
     private func observeCompetingBrightnessApps() {
-        let competing: Set<String> = [
-            "pro.betterdisplay.BetterDisplay",
-            "me.guillaumeb.MonitorControl",
-            "fyi.lunar.Lunar",
-        ]
-        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let competing = BrightnessKeyMap.otherBrightnessApps
+        refreshOtherBrightnessApp()
+        let center = NSWorkspace.shared.notificationCenter
+        launchObserver = center.addObserver(
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   let id = app.bundleIdentifier, competing.contains(id) else { return }
+            self?.refreshOtherBrightnessApp()
             // Give the newly launched app a moment to install its tap, then reclaim head.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self?.reclaimHead()
             }
         }
+        quitObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let id = app.bundleIdentifier, competing.contains(id) else { return }
+            self?.refreshOtherBrightnessApp()
+        }
+    }
+
+    /// Main thread.
+    private func refreshOtherBrightnessApp() {
+        let running = NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier.map(BrightnessKeyMap.otherBrightnessApps.contains) ?? false
+        }
+        let changed = lock.withLock { () -> Bool in
+            defer { otherBrightnessAppRunning = running }
+            return otherBrightnessAppRunning != running
+        }
+        if changed { Log.info("brightness keys: another brightness app \(running ? "is running" : "quit")") }
     }
 
     /// On the tap thread.
@@ -179,20 +198,12 @@ final class BrightnessKeys: @unchecked Sendable {
         }
         if type == .keyDown || type == .keyUp {
             let code = event.getIntegerValueField(.keyboardEventKeycode)
-            let isUp: Bool
-            if code == Self.brightnessUpKeyCode {
-                isUp = true
-            } else if code == Self.brightnessDownKeyCode {
-                isUp = false
-            } else if code == Self.f1KeyCode || code == Self.f2KeyCode {
-                // Only treat F1/F2 (e.g. compact keyboard Fn+1 / Fn+2) as brightness when
-                // no Command/Control modifier is held (Option+Shift allowed for fine steps).
-                let disallowed: CGEventFlags = [.maskCommand, .maskControl]
-                guard event.flags.intersection(disallowed).isEmpty else {
-                    return Unmanaged.passUnretained(event)
-                }
-                isUp = (code == Self.f2KeyCode)
-            } else {
+            // With BetterDisplay running, the brightness action keys arrive as F14/F15
+            // (seen with --trace-keys on 2026-12-20), so they are caught here first.
+            guard let isUp = BrightnessKeyMap.direction(
+                keyCode: code,
+                commandOrControl: !event.flags.intersection([.maskCommand, .maskControl]).isEmpty,
+                otherBrightnessAppRunning: lock.withLock { otherBrightnessAppRunning }) else {
                 return Unmanaged.passUnretained(event)
             }
             guard let controller = target else { return Unmanaged.passUnretained(event) }

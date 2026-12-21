@@ -9,7 +9,7 @@ You do not need to write code to help. In order of what the project needs most:
 2. **Report a bug** with the [bug form](https://github.com/sibawono/WiredDisplay/issues/new?template=bug_report.yml).
    Steps that reproduce it matter more than a long log.
 3. **Fix the documentation.** If a step in the README or the
-   [install guide](docs/share/PANDUAN-INSTALASI.txt) confused you, it will confuse others.
+   [install guide](docs/share/INSTALLATION-GUIDE.txt) confused you, it will confuse others.
 4. **Send code.** Open an issue first for anything larger than a small fix.
 
 Questions and ideas go to [Discussions](https://github.com/sibawono/WiredDisplay/discussions).

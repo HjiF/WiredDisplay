@@ -41,6 +41,19 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Only these apps may use the hidden "iPad Speaker Tap" and "iPad Microphone Feed" devices
+# (CL-020): the default host ID, plus this build's own host ID when it differs.
+HOST_BUNDLE_ID="${WD_AUDIO_HOST_BUNDLE_ID:-dev.wireddisplay.host}"
+if [[ ! "$HOST_BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "invalid WD_AUDIO_HOST_BUNDLE_ID" >&2
+  exit 2
+fi
+/usr/libexec/PlistBuddy -c "Add :WDHostBundleIdentifiers array" \
+  -c "Add :WDHostBundleIdentifiers:0 string dev.wireddisplay.host" "$BUNDLE/Contents/Info.plist" >/dev/null
+if [[ "$HOST_BUNDLE_ID" != "dev.wireddisplay.host" ]]; then
+  /usr/libexec/PlistBuddy -c "Add :WDHostBundleIdentifiers:1 string $HOST_BUNDLE_ID" "$BUNDLE/Contents/Info.plist" >/dev/null
+fi
+
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ {print $2; exit}')}"
 IDENTITY="${IDENTITY:-$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')}"
 IDENTITY="${IDENTITY:--}"
@@ -51,7 +64,7 @@ if [[ "$IDENTITY" == "-" ]]; then
   RUNTIME_ARGS=()
 fi
 xattr -cr "$BUNDLE"
-codesign --force "${RUNTIME_ARGS[@]}" "$TS_FLAG" --sign "$IDENTITY" "$BUNDLE"
+codesign --force ${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"} "$TS_FLAG" --sign "$IDENTITY" "$BUNDLE"
 codesign --verify --strict "$BUNDLE"
 mkdir -p "$OUT"
 rm -rf "$DRIVER"

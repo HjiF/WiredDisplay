@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds dist/WiredDisplay-<version>.dmg: the host app and an Applications
 # shortcut on a drawn background (scripts/dmg/make-background.py), and below
-# them one "Extras" folder with README and Panduan Instalasi.
+# them one "Extras" folder with README and Installation Guide.
 # The iPad app is distributed via TestFlight.
 # The audio driver and iPad Touch ID / Face ID unlock are installed from the app
 # itself (Setup Assistant on first launch, and the Audio and Touch ID & Security
@@ -41,18 +41,35 @@ ROOT="$STAGE/WiredDisplay"
 mkdir -p "$ROOT" dist
 
 # Host app, built and signed by the regular script into the staging folder.
-INSTALL_DIR="$ROOT" ./scripts/build-host-app.sh >/dev/null
+INSTALL_DIR="$ROOT" WD_AUDIO_DEXT="${WD_AUDIO_DEXT:-0}" WD_TELEMETRY_DEFAULT="${WD_TELEMETRY_DEFAULT:-0}" ./scripts/build-host-app.sh >/dev/null
+if [[ "${WD_AUDIO_DEXT:-0}" == "1" ]]; then
+    DEXT_BUNDLE="$ROOT/WiredDisplayHost.app/Contents/Library/SystemExtensions/app.wireddisplay.host.audio.dext"
+    if [[ ! -d "$DEXT_BUNDLE" ]]; then
+        echo "error: WD_AUDIO_DEXT=1 DMG build missing embedded $DEXT_BUNDLE" >&2
+        exit 1
+    fi
+    HOST_ARCHS="$(lipo -archs "$ROOT/WiredDisplayHost.app/Contents/MacOS/WiredDisplayHost")"
+    DEXT_ARCHS="$(lipo -archs "$DEXT_BUNDLE/app.wireddisplay.host.audio")"
+    if [[ "$HOST_ARCHS" != "arm64" || "$DEXT_ARCHS" != "arm64" ]]; then
+        echo "error: expected arm64-only binaries (host='$HOST_ARCHS', dext='$DEXT_ARCHS')" >&2
+        exit 1
+    fi
+    MIN_OS="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$ROOT/WiredDisplayHost.app/Contents/Info.plist")"
+    if [[ "$MIN_OS" != "14.0" ]]; then
+        echo "error: expected LSMinimumSystemVersion 14.0, got '$MIN_OS'" >&2
+        exit 1
+    fi
+    codesign --verify --strict --deep "$DEXT_BUNDLE"
+    codesign --verify --strict --deep "$ROOT/WiredDisplayHost.app"
+fi
 ln -s /Applications "$ROOT/Applications"
 
 if [[ "$IDENTITY" == "-" ]]; then
     GATEKEEPER_EN="Local ad-hoc build: on first launch, approve it in System Settings > Privacy & Security > \"Open Anyway\"."
-    GATEKEEPER_ID="Build lokal (ad-hoc): jika macOS menolak saat pertama dibuka, klik Done lalu buka System Settings > Privacy & Security > klik \"Open Anyway\"."
 elif [[ -n "${NOTARY_PROFILE:-}" ]]; then
     GATEKEEPER_EN="Signed with Apple Developer ID."
-    GATEKEEPER_ID="Sudah ditandatangani dengan Apple Developer ID."
 else
     GATEKEEPER_EN="Signed with Apple Developer ID (local build). If macOS blocks first launch, approve it in System Settings > Privacy & Security > \"Open Anyway\"."
-    GATEKEEPER_ID="Ditandatangani dengan Apple Developer ID (build lokal). Jika macOS menolak saat pertama dibuka, buka System Settings > Privacy & Security > klik \"Open Anyway\"."
 fi
 
 DOCS="$ROOT/Extras"
@@ -70,47 +87,17 @@ WiredDisplay $VERSION - use an iPad as a display for this Mac
    - iPad: plug in USB-C. A new iPad pairs over the cable once; then Auto or
      Wi-Fi in Settings > General works for it.
 4. Optional extras (all managed from Settings...):
-   - Settings > Audio: installs "iPad Speaker" and "iPad Microphone".
+   - Settings > Audio: installs or removes "iPad Speaker" and "iPad Microphone"
+     (deactivates only AudioDriverKit without touching Camera or Touch ID).
+     Moving WiredDisplayHost.app to Trash deactivates all bundled system
+     extensions (Audio and Camera).
    - Settings > Camera: installs the native "WiredDisplay Camera" extension (no OBS needed).
    - Settings > Biometrics & Security: installs iPad Touch ID / Face ID for sudo, Lock Screen, and admin dialogs.
 
 $GATEKEEPER_EN
 EOF
 
-cat > "$DOCS/PANDUAN-INSTALASI.txt" <<EOF
-Panduan Instalasi WiredDisplay $VERSION (Mac + iPad)
-==============================================================
-
-1. Instalasi di Mac (WiredDisplay-$VERSION.dmg)
-----------------------------------------------
-1. Tarik WiredDisplayHost.app ke folder /Applications (wajib di /Applications agar
-   ekstensi kamera native WiredDisplay Camera dapat diaktifkan macOS).
-2. Buka WiredDisplayHost.app. Saat pertama dibuka, Setup Assistant memandu
-   izin, driver audio, kamera native, dan Touch ID (opsional).
-   $GATEKEEPER_ID
-3. Aktifkan izin macOS yang diminta:
-   - Screen Recording (wajib agar layar Mac terkirim).
-   - Accessibility (wajib untuk input sentuh, stylus, dan keyboard).
-4. (Opsional) Dari Settings...:
-   - Audio: pasang driver "iPad Speaker" & "iPad Microphone" lewat macOS Installer.
-   - Camera: pasang ekstensi kamera native "WiredDisplay Camera" (tanpa OBS).
-   - Biometrics & Security: pasang iPad Touch ID / Face ID untuk sudo, Lock Screen, dan dialog admin.
-
-2. Instalasi di iPad (TestFlight)
----------------------------------
-1. Pasang app TestFlight dari App Store di iPad.
-2. Buka https://testflight.apple.com/join/Jv2ZT4GU di iPad lalu ketuk Install.
-
-3. Cara Menghubungkan
----------------------
-A. Lewat Kabel USB-C (Plug-and-Play):
-   1. Colokkan kabel USB-C data antara Mac dan iPad.
-   2. Pada koneksi pertama, cocokkan kode pairing 6 digit lalu tap Pair.
-
-B. Lewat Wi-Fi Lokal Terenkripsi (setelah pernah dipasangkan lewat USB-C):
-   1. Pastikan Mac dan iPad berada di jaringan Wi-Fi yang sama.
-   2. Di Mac, buka Settings > General, pilih Auto atau Wi-Fi.
-EOF
+cp docs/share/INSTALLATION-GUIDE.txt "$DOCS/INSTALLATION-GUIDE.txt"
 
 # Volume icon: macOS's own removable-drive icon (taken from this Mac, not stored in the repo)
 # with the app's artwork printed on its face. Then the window background (1x + 2x in one TIFF).
@@ -122,7 +109,7 @@ mkdir -p "$ROOT/.background"
 python3 scripts/dmg/make-background.py "$STAGE"
 tiffutil -cathidpicheck "$STAGE/background.png" "$STAGE/background@2x.png" -out "$ROOT/.background/background.tiff" 2>/dev/null
 
-DMG="dist/WiredDisplay-$VERSION.dmg"
+DMG="dist/WiredDisplay-${VERSION}${DMG_SUFFIX:-}.dmg"
 rm -f "$DMG"
 xattr -cr "$ROOT"
 RW="$STAGE/rw.dmg"

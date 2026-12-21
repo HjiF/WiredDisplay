@@ -20,7 +20,7 @@ fi
 clang -shared -fPIC -O2 -Wall -Wextra -arch arm64 \
     -framework Security -framework CoreFoundation -lpam \
     "${REPO_ROOT}/MacVirtualDevices/PamModule/pam_wireddisplay.c" -o "${OUT}/pam_wireddisplay.so"
-codesign --force "${RUNTIME_ARGS[@]}" "${TS_FLAG}" --sign "${IDENTITY}" "${OUT}/pam_wireddisplay.so"
+codesign --force ${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"} "${TS_FLAG}" --sign "${IDENTITY}" "${OUT}/pam_wireddisplay.so"
 BUNDLE="${OUT}/WiredDisplayAuth.bundle"
 rm -rf "${BUNDLE}"
 mkdir -p "${BUNDLE}/Contents/MacOS"
@@ -29,5 +29,5 @@ clang -bundle -fPIC -O2 -Wall -Wextra -arch arm64 \
     -framework Security -framework CoreFoundation \
     "${REPO_ROOT}/MacVirtualDevices/AuthPlugin/WiredDisplayAuth.c" -o "${BUNDLE}/Contents/MacOS/WiredDisplayAuth"
 xattr -cr "${BUNDLE}"
-codesign --force "${RUNTIME_ARGS[@]}" "${TS_FLAG}" --sign "${IDENTITY}" "${BUNDLE}"
+codesign --force ${RUNTIME_ARGS[@]+"${RUNTIME_ARGS[@]}"} "${TS_FLAG}" --sign "${IDENTITY}" "${BUNDLE}"
 echo "built ${OUT}/pam_wireddisplay.so and ${BUNDLE} (signed with ${IDENTITY:0:8}…)"

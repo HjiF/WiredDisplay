@@ -27,7 +27,7 @@ body:
     attributes:
       label: WiredDisplay version
       description: "On the Mac: Settings › About."
-      placeholder: "e.g. 0.5.19 (build 35)"
+      placeholder: "e.g. 0.5.20 (build 37)"
     validations:
       required: true
   - type: dropdown

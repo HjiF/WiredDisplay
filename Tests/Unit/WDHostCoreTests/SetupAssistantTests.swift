@@ -47,4 +47,14 @@ final class SetupAssistantTests: XCTestCase {
         XCTAssertFalse(readiness(touchID: .notInstalled, key: false).canInstallTouchID)
         XCTAssertTrue(readiness(touchID: .notInstalled, key: true).canInstallTouchID)
     }
+
+    /// Opening the app again is the only way in when macOS hides the menu bar icon.
+    func testOpeningTheRunningAppShowsSettings() {
+        XCTAssertEqual(AppReopen.destination(setupAssistantOpen: false), .settings)
+    }
+
+    /// Settings must not cover a setup that is still in progress.
+    func testOpeningTheRunningAppReturnsToAnOpenSetupAssistant() {
+        XCTAssertEqual(AppReopen.destination(setupAssistantOpen: true), .setupAssistant)
+    }
 }

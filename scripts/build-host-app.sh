@@ -50,7 +50,23 @@ fi
 # The audio driver ("iPad Speaker", "iPad Microphone") and its native macOS Installer
 # package (when a Developer ID Installer identity is available), plus Terminal scripts
 # as fallback for source builds.
-OUT="$STAGE/driver" ./scripts/build-audio-driver.sh >/dev/null
+# The driver lets only this host use its hidden devices (CL-020), so it needs the bundle ID the
+# host is signed with: the provisioning profile's ID when one is used below, else the default.
+DRIVER_HOST_BUNDLE_ID="dev.wireddisplay.host"
+DRIVER_PROFILE_DIR="docs/evidence/profiles"
+if [[ ! -d "$DRIVER_PROFILE_DIR" ]]; then
+  DRIVER_GIT_COMMON="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  [[ -n "$DRIVER_GIT_COMMON" ]] && DRIVER_PROFILE_DIR="$DRIVER_GIT_COMMON/../docs/evidence/profiles"
+fi
+DRIVER_HOST_PROFILE="${HOST_PROFILE:-$DRIVER_PROFILE_DIR/WiredDisplayHost.provisionprofile}"
+if [[ -f "$DRIVER_HOST_PROFILE" && "$IDENTITY" != "-" ]]; then
+  DRIVER_PROF_PLIST="$STAGE/driver-host-profile.plist"
+  security cms -D -i "$DRIVER_HOST_PROFILE" > "$DRIVER_PROF_PLIST" 2>/dev/null
+  DRIVER_APP_ID="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$DRIVER_PROF_PLIST")"
+  DRIVER_TEAM_ID="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.team-identifier" "$DRIVER_PROF_PLIST")"
+  DRIVER_HOST_BUNDLE_ID="${DRIVER_APP_ID#${DRIVER_TEAM_ID}.}"
+fi
+OUT="$STAGE/driver" WD_AUDIO_HOST_BUNDLE_ID="$DRIVER_HOST_BUNDLE_ID" ./scripts/build-audio-driver.sh >/dev/null
 ditto "$STAGE/driver/WiredDisplayAudio.driver" "$APP/Contents/Resources/Audio/WiredDisplayAudio.driver"
 INSTALLER_IDENTITY="${INSTALLER_SIGN_IDENTITY:-$(security find-identity -v -p basic | awk '/Developer ID Installer/ {print $2; exit}')}"
 if [[ -n "$INSTALLER_IDENTITY" ]]; then
@@ -152,7 +168,7 @@ chmod +x "$APP/Contents/Resources/Audio/InstallAudioDriver.command" "$APP/Conten
 # Bundle prebuilt Touch ID / Face ID PAM + AuthorizationPlugin modules and scripts
 # so users can install, repair, or uninstall directly from the menu-bar Touch ID tab.
 OUT="$APP/Contents/Resources/TouchID" ./scripts/build-pam-modules.sh >/dev/null 2>&1
-cp scripts/install-pam.sh scripts/uninstall-pam.sh "$APP/Contents/Resources/TouchID/"
+cp scripts/install-pam.sh scripts/uninstall-pam.sh scripts/verify-auth-modules.sh "$APP/Contents/Resources/TouchID/"
 cat > "$APP/Contents/Resources/TouchID/InstallTouchID.command" <<'CMD'
 #!/bin/bash
 set -e
@@ -217,12 +233,19 @@ if [[ -f "$HOST_PROFILE" && "$IDENTITY" != "-" ]]; then
     mkdir -p "$APP/Contents/Library/SystemExtensions"
     dext_rc=0
     OUT="$APP/Contents/Library/SystemExtensions" SIGN_IDENTITY="$IDENTITY" AUDIO_DEXT_PROFILE="${AUDIO_DEXT_PROFILE:-}" ./scripts/build-audio-dext.sh >/dev/null || dext_rc=$?
-    if [[ "$dext_rc" -eq 2 ]]; then
-      echo "note: skipping optional AudioDriverKit .dext embed (provisioning profile not found)" >&2
-    elif [[ "$dext_rc" -ne 0 ]]; then
+    if [[ "$dext_rc" -ne 0 ]]; then
+      echo "error: WD_AUDIO_DEXT=1 requires the AudioDriverKit .dext and its provisioning profile (build-audio-dext.sh exited $dext_rc)" >&2
       exit "$dext_rc"
     fi
+    DEXT_BUNDLE="$APP/Contents/Library/SystemExtensions/app.wireddisplay.host.audio.dext"
+    if [[ ! -d "$DEXT_BUNDLE" ]]; then
+      echo "error: WD_AUDIO_DEXT=1 was set, but $DEXT_BUNDLE was not produced" >&2
+      exit 1
+    fi
   fi
+elif [[ "${WD_AUDIO_DEXT:-0}" == "1" ]]; then
+  echo "error: WD_AUDIO_DEXT=1 requires a signed host build with HOST_PROFILE present ($HOST_PROFILE)" >&2
+  exit 2
 fi
 
 # CL-014: a Developer ID build pins its own team for in-app updates; other
@@ -237,6 +260,13 @@ if [[ "$IDENTITY" != "-" ]]; then
 fi
 UPDATE_TEAM_PLIST=""
 [[ -n "$UPDATE_TEAM_ID" ]] && UPDATE_TEAM_PLIST="  <key>WDUpdateTeamID</key><string>${UPDATE_TEAM_ID}</string>"
+TELEMETRY_DEFAULT_PLIST=""
+[[ "${WD_TELEMETRY_DEFAULT:-0}" == "1" ]] && TELEMETRY_DEFAULT_PLIST="  <key>WDDevMetricsDefault</key><true/>"
+
+if [[ "$HOST_BUNDLE_ID" != "$DRIVER_HOST_BUNDLE_ID" ]]; then
+  echo "error: the audio driver was built for a different host bundle ID; the host could not use its own speaker tap (CL-020)." >&2
+  exit 1
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -245,14 +275,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleIdentifier</key><string>${HOST_BUNDLE_ID}</string>
 ${UPDATE_TEAM_PLIST}
+${TELEMETRY_DEFAULT_PLIST}
   <key>CFBundleName</key><string>WiredDisplayHost</string>
   <key>CFBundleDisplayName</key><string>WiredDisplay</string>
   <key>CFBundleExecutable</key><string>WiredDisplayHost</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.5.19</string>
-  <key>CFBundleVersion</key><string>35</string>
+  <key>CFBundleShortVersionString</key><string>0.5.20</string>
+  <key>CFBundleVersion</key><string>37</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -314,3 +345,10 @@ fi
 rm -rf "$INSTALL_DIR/WiredDisplayHost.app"
 mv "$STAGED_APP" "$INSTALL_DIR/WiredDisplayHost.app"
 echo "installed $INSTALL_DIR/WiredDisplayHost.app — run it with: open \"$INSTALL_DIR/WiredDisplayHost.app\""
+# Dev metrics on this Mac for every build (P-065): a marker next to the metrics file.
+source "$(dirname "$0")/dev-metrics-optin.sh"
+if wd_dev_metrics_wanted; then
+  mkdir -p "$HOME/Library/Logs"
+  touch "$HOME/Library/Logs/WiredDisplayHost.metrics.on"
+  echo "dev metrics: on (~/Library/Logs/WiredDisplayHost.metrics.jsonl); scripts/metrics-report.py reads it"
+fi

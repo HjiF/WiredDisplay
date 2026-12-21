@@ -1,4 +1,4 @@
-import WDHostCore
+@testable import WDHostCore
 import WDSession
 import XCTest
 
@@ -16,7 +16,7 @@ final class AuthCallerClassifierTests: XCTestCase {
             "/usr/bin/ssh",
             "/bin/zsh",
             "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
-        ])
+        ], isTrustedApp: { $0 == "/System/Applications/Utilities/Terminal.app" })
         XCTAssertEqual(term, .terminal(name: "Terminal", leaf: "ssh"))
         XCTAssertEqual(term.auditLabel, "ssh via Terminal")
 
@@ -24,6 +24,42 @@ final class AuthCallerClassifierTests: XCTestCase {
         XCTAssertEqual(app, .app(name: "git"))
 
         XCTAssertEqual(AuthCallerClassifier.classify(ancestorPaths: []), .unknown)
+    }
+
+    func testAnUnverifiedTerminalGetsANeutralLabel() {
+        // CL-012: a copy named Terminal.app without a valid signature is not "Terminal".
+        let fake = AuthCallerClassifier.classify(ancestorPaths: [
+            "/usr/bin/sudo",
+            "/Users/alice/Downloads/Terminal.app/Contents/MacOS/Terminal",
+        ])
+        XCTAssertEqual(fake, .app(name: "sudo"))
+    }
+
+    func testNamesMatchWholePathComponents() {
+        // CL-012: "/claudette/" is not Claude, "Terminal.app.bak" is not Terminal.
+        XCTAssertEqual(AuthCallerClassifier.classify(ancestorPaths: [
+            "/usr/bin/sudo", "/Users/alice/claudette/run",
+        ]), .app(name: "sudo"))
+        XCTAssertEqual(AuthCallerClassifier.classify(ancestorPaths: [
+            "/usr/bin/sudo", "/opt/homebrew/bin/claude",
+        ]), .aiAgent(name: "Claude", leaf: "sudo"))
+        XCTAssertEqual(AuthCallerClassifier.classify(ancestorPaths: [
+            "/usr/bin/sudo", "/Applications/Terminal.app.bak/Contents/MacOS/Terminal",
+        ], isTrustedApp: { _ in true }), .app(name: "sudo"))
+    }
+
+    func testTheSignatureCheckAcceptsTerminalAndRefusesACopy() throws {
+        let terminal = "/System/Applications/Utilities/Terminal.app"
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: terminal))
+        XCTAssertTrue(AuthCallerClassifier.hasValidSignature(bundlePath: terminal))
+
+        let fake = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wd-caller-\(UUID().uuidString)/Terminal.app/Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: fake, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fake.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()) }
+        try Data("#!/bin/sh\n".utf8).write(to: fake.appendingPathComponent("Terminal"))
+        XCTAssertFalse(AuthCallerClassifier.hasValidSignature(
+            bundlePath: fake.deletingLastPathComponent().deletingLastPathComponent().path))
     }
 
     func testFormatReasonIsBounded() {

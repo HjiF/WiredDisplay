@@ -1,0 +1,192 @@
+WiredDisplay — Installation Guide (EN / ID)
+================================================================
+
+Make your iPad a full-time companion to your Mac: a second screen that can also be
+its speakers, microphone and webcam, and that you can touch, draw and type on.
+It connects over USB-C, or over encrypted local Wi-Fi once paired.
+
+================================================================
+ENGLISH — INSTALLATION GUIDE
+================================================================
+
+Updating to 0.5.20 (build 37)
+-----------------------------
+Update the Mac app and the iPad app. To position the iPad, open Settings >
+Display on the Mac and drag the iPad in Display Arrangement. To show the
+same picture on both screens, turn on Mirror Main Display.
+
+If you use iPad audio or biometric approvals, update those components in
+Settings > Audio and Settings > Biometrics & Security. Check that the key
+fingerprint on the Mac matches the one shown on your iPad before approving.
+
+Requirements
+------------
+- Mac running macOS 14 (Sonoma) or newer and Apple silicon (M1 or newer). Intel Macs
+  are not supported by the download.
+- iPad running iPadOS 17 or newer.
+- A USB-C data cable (not charge-only). For Pro bitrate, a 10 Gb/s USB-C or
+  Thunderbolt cable is recommended.
+
+1. Install the Mac Host
+-----------------------
+Option A — DMG (recommended):
+  1. Open WiredDisplay-<version>.dmg and drag WiredDisplayHost.app into
+     /Applications (must be in /Applications so macOS allows the built-in
+     WiredDisplay Camera System Extension).
+  2. Open WiredDisplayHost.app. Its icon appears in the menu bar.
+
+Option B — Homebrew:
+  brew install --cask sibawono/tap/wireddisplay
+
+The host lives in the Mac menu bar (no Dock icon). On first launch, Setup
+Assistant walks through permissions and optional extras. You can skip any extra
+and configure it later in Settings… (menu bar › Settings…).
+
+No icon in the menu bar? macOS hides icons when the menu bar is full or behind
+the notch. Open WiredDisplay again from Applications to show Settings, and check
+that it is allowed in System Settings › Menu Bar.
+
+2. Install the iPad App (TestFlight)
+------------------------------------
+1. Install Apple's TestFlight app from the App Store on your iPad.
+2. Open https://testflight.apple.com/join/Jv2ZT4GU on your iPad and tap
+   Install.
+
+3. Connect & Pair
+-----------------
+1. Plug your iPad into your Mac with a USB-C data cable and open WiredDisplay
+   on the iPad.
+2. When the iPad shows a 6-digit code, tap Pair. The Mac accepts your first
+   iPad without asking. If you add another iPad later, or pair again after
+   forgetting one, the Mac asks too: check that both show the same code. All traffic (both USB-C and Wi-Fi) is end-to-end encrypted
+   with AES-256-GCM.
+3. Grant Screen Recording permission on your Mac (required to stream the
+   display). Grant Accessibility if you want touch, Apple Pencil, or keyboard
+   input, then turn on "Touch, Pencil & Keyboard" in the menu bar.
+4. For encrypted local Wi-Fi (after pairing once over USB-C): switch Connection
+   to Auto or Wi-Fi in the Mac menu bar or Settings › General.
+
+4. Optional Extras (Mac Settings…)
+----------------------------------
+- Audio (Settings › Audio): Click "Install Audio Driver…" to run the signed
+  macOS Installer (.pkg) for "iPad Speaker" and "iPad Microphone". Grant
+  Microphone permission when asked (macOS treats the virtual loopback stream
+  as an audio input; your Mac's physical mic is never recorded). Turn on "Play
+  on Mac speakers too" for synchronized Mac + iPad playback. To remove the
+  audio driver (or deactivate only the optional AudioDriverKit system extension
+  without affecting Camera or Touch ID), use Settings › Audio. Moving
+  WiredDisplayHost.app to Trash deactivates all bundled system extensions
+  (both AudioDriverKit and Camera) without touching Touch ID.
+- Camera (Settings › Camera): Click "Install Camera Extension" and enable
+  WiredDisplay in System Settings › General › Login Items & Extensions › Camera
+  Extensions. Select "WiredDisplay Camera" in Zoom, Google Meet, or FaceTime
+  (no third-party software required). The iPad camera and microphone work
+  only for the Mac you turned them on for, and stop when WiredDisplay leaves
+  the iPad screen; turn them on again when you come back.
+- Touch ID & Face ID (Settings › Biometrics & Security): On the iPad, open
+  Controls › More › Enroll Touch ID / Face ID Key, then click "Install…" on
+  the Mac to approve sudo, Lock Screen, and admin dialogs from your iPad.
+
+5. Tips & Shortcuts
+-------------------
+- Clean Display Mode: Enable "Hide Floating Controls Button on iPad" in Mac
+  Settings › Display for an unobstructed screen. Tap with 4 fingers anywhere
+  on the iPad to open or close Controls anytime (the button also reappears
+  automatically when disconnected).
+- Display Space: Choose Default, Larger (native 1:1 Retina), More, or Most in
+  the menu bar or Settings › Display.
+- Mac keyboard brightness keys adjust the real iPad screen brightness.
+
+
+================================================================
+BAHASA INDONESIA — PANDUAN INSTALASI
+================================================================
+
+Pembaruan ke 0.5.20 (build 37)
+------------------------------
+Perbarui aplikasi Mac dan iPad. Buka Settings > Display di Mac, lalu seret
+iPad di Display Arrangement sesuai posisi di meja. Untuk menampilkan gambar
+yang sama di kedua layar, aktifkan Mirror Main Display.
+
+Jika memakai audio iPad atau persetujuan biometrik, perbarui komponennya di
+Settings > Audio dan Settings > Biometrics & Security. Sebelum menyetujui,
+pastikan sidik jari kunci yang tampil di Mac dan iPad sama.
+
+Yang Dibutuhkan
+---------------
+- Mac dengan macOS 14 (Sonoma) atau lebih baru dan Apple silicon (M1 atau lebih baru). Mac
+  Intel tidak didukung oleh unduhan ini.
+- iPad dengan iPadOS 17 atau lebih baru.
+- Kabel USB-C yang mendukung data (bukan kabel khusus charging). Untuk Pro
+  bitrate, disarankan kabel USB-C 10 Gb/s atau Thunderbolt.
+
+1. Pasang App Mac (Host)
+------------------------
+Cara A — DMG (disarankan):
+  1. Buka WiredDisplay-<version>.dmg lalu seret WiredDisplayHost.app ke folder
+     /Applications (wajib di /Applications agar macOS mengizinkan ekstensi
+     kamera native WiredDisplay Camera).
+  2. Buka WiredDisplayHost.app. Ikonnya muncul di menu bar.
+
+Cara B — Homebrew:
+  brew install --cask sibawono/tap/wireddisplay
+
+Host berjalan di menu bar Mac (tanpa ikon Dock). Saat pertama dibuka, Setup
+Assistant memandu izin dan fitur opsional. Fitur opsional bisa dilewati dan
+diatur kapan saja lewat Settings… (menu bar › Settings…).
+
+Ikon tidak terlihat di menu bar? macOS menyembunyikan ikon saat menu bar penuh
+atau tertutup notch. Buka WiredDisplay sekali lagi dari Applications untuk
+menampilkan Settings, lalu pastikan app ini diizinkan di System Settings ›
+Menu Bar.
+
+2. Pasang App iPad (TestFlight)
+-------------------------------
+1. Pasang app TestFlight dari App Store di iPad.
+2. Buka https://testflight.apple.com/join/Jv2ZT4GU di iPad lalu ketuk
+   Install.
+
+3. Hubungkan & Pairing
+----------------------
+1. Colokkan iPad ke Mac dengan kabel USB-C data, lalu buka app WiredDisplay di
+   iPad.
+2. Saat iPad menampilkan kode 6 digit, ketuk Pair. Mac menerima iPad pertamamu
+   tanpa bertanya. Kalau nanti kamu menambah iPad lain, atau memasangkan lagi
+   setelah melupakan iPad, Mac juga akan bertanya: pastikan kode di keduanya sama. Seluruh koneksi (baik USB-C maupun Wi-Fi) terenkripsi penuh
+   dengan AES-256-GCM.
+3. Izinkan Screen Recording di Mac (wajib untuk menampilkan layar ke iPad).
+   Izinkan Accessibility jika ingin memakai sentuhan, Apple Pencil, dan
+   keyboard, lalu aktifkan "Touch, Pencil & Keyboard" di menu bar.
+4. Untuk Wi-Fi lokal terenkripsi (setelah sekali pair lewat USB-C): pilih Auto
+   atau Wi-Fi di menu bar Mac atau Settings › General.
+
+4. Fitur Opsional (Settings… di Mac)
+------------------------------------
+- Audio (Settings › Audio): Klik "Install Audio Driver…" untuk menjalankan
+  macOS Installer (.pkg) resmi untuk "iPad Speaker" dan "iPad Microphone".
+  Izinkan akses Microphone saat diminta (macOS mengelompokkan loopback audio
+  sebagai input; mic fisik Mac tidak pernah direkam). Nyalakan "Play on Mac
+  speakers too" untuk suara serentak di Mac dan iPad. Untuk menghapus driver
+  audio (atau menonaktifkan ekstensi sistem AudioDriverKit opsional saja tanpa
+  menyentuh Kamera atau Touch ID), gunakan Settings › Audio. Memindahkan
+  WiredDisplayHost.app ke Trash akan menonaktifkan seluruh ekstensi sistem di
+  dalam app (baik AudioDriverKit maupun Kamera) tanpa menyentuh Touch ID.
+- Camera (Settings › Camera): Klik "Install Camera Extension" lalu aktifkan
+  WiredDisplay di System Settings › General › Login Items & Extensions › Camera
+  Extensions. Pilih "WiredDisplay Camera" di Zoom, Google Meet, atau FaceTime
+  (tanpa aplikasi pihak ketiga). Kamera dan mikrofon iPad hanya bekerja untuk
+  Mac tempat Anda menyalakannya, dan berhenti saat WiredDisplay tidak lagi
+  tampil di layar iPad; nyalakan lagi ketika Anda kembali.
+- Touch ID & Face ID (Settings › Biometrics & Security): Di iPad, buka
+  Controls › More › Enroll Touch ID / Face ID Key, lalu klik "Install…" di Mac
+  untuk menyetujui sudo, Lock Screen, dan dialog admin langsung dari iPad.
+
+5. Tips & Pintasan
+------------------
+- Layar Bersih (Clean Display Mode): Aktifkan "Hide Floating Controls Button on
+  iPad" di Mac Settings › Display untuk menyembunyikan tombol bulat sepenuhnya.
+  Ketuk dengan 4 jari di mana saja pada layar iPad untuk membuka/menutup
+  Controls kapan saja (tombol juga otomatis muncul lagi saat terputus).
+- Display Space: Pilih Default, Larger (1:1 Retina native), More, atau Most di
+  menu bar atau Settings › Display.
+- Tombol brightness di keyboard Mac langsung mengatur kecerahan asli layar iPad.

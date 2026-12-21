@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 /// Classifies the calling process of a `sudo` (PAM) or `ssh-agent` Unix socket request
 /// by walking its parent PID chain (`LOCAL_PEERPID` -> `sysctl` -> `proc_pidpath`).
@@ -33,59 +34,74 @@ public enum AuthCaller: Equatable, Sendable {
 }
 
 public enum AuthCallerClassifier {
-    private static let agentMatchers: [(pattern: String, display: String)] = [
+    /// A name matches only a whole path component: the executable ("claude") or an app bundle
+    /// ("Claude.app"). The old substring match also caught "/Users/x/claudette/tool" (CL-012).
+    private static let agentMatchers: [(component: String, display: String)] = [
         ("Antigravity.app", "Antigravity"),
-        ("/claude", "Claude"),
-        ("/Claude.app", "Claude"),
+        ("claude", "Claude"),
+        ("Claude.app", "Claude"),
         ("Cursor.app", "Cursor"),
-        ("/cursor", "Cursor"),
-        ("/codex", "Codex"),
-        ("/gemini", "Gemini CLI"),
+        ("cursor", "Cursor"),
+        ("codex", "Codex"),
+        ("gemini", "Gemini CLI"),
         ("Windsurf.app", "Windsurf"),
-        ("/windsurf", "Windsurf"),
-        ("/cline", "Cline"),
-        ("/aider", "Aider"),
-        ("/copilot", "Copilot CLI"),
-        ("/opencode", "OpenCode"),
+        ("windsurf", "Windsurf"),
+        ("cline", "Cline"),
+        ("aider", "Aider"),
+        ("copilot", "Copilot CLI"),
+        ("opencode", "OpenCode"),
         ("Zed.app", "Zed"),
-        ("/zed", "Zed"),
-        ("/roo", "Roo"),
-        ("/goose", "Goose"),
+        ("zed", "Zed"),
+        ("roo", "Roo"),
+        ("goose", "Goose"),
         ("Kiro.app", "Kiro"),
         ("Trae.app", "Trae"),
     ]
 
-    private static let terminalMatchers: [(pattern: String, display: String)] = [
+    /// Terminal apps. "Terminal" tells the user a person typed the command, so it is given only
+    /// when `isTrustedApp` confirms the app bundle's code signature; any other caller gets a
+    /// neutral label with its executable name (CL-012).
+    private static let terminalMatchers: [(component: String, display: String)] = [
         ("Terminal.app", "Terminal"),
         ("iTerm.app", "iTerm2"),
-        ("iTerm2", "iTerm2"),
+        ("iTerm2.app", "iTerm2"),
         ("Warp.app", "Warp"),
         ("WarpPreview.app", "Warp"),
         ("Ghostty.app", "Ghostty"),
-        ("/ghostty", "Ghostty"),
         ("Alacritty.app", "Alacritty"),
-        ("/alacritty", "Alacritty"),
         ("kitty.app", "Kitty"),
-        ("/kitty", "Kitty"),
         ("WezTerm.app", "WezTerm"),
-        ("/wezterm", "WezTerm"),
         ("Hyper.app", "Hyper"),
-        ("/tmux", "tmux"),
-        ("/screen", "screen"),
     ]
 
-    /// Pure classification over an ordered list of ancestor executable paths, starting at the peer process itself.
-    public static func classify(ancestorPaths: [String]) -> AuthCaller {
+    /// The app bundle path in `path` that ends with `component` (".../Terminal.app"), if any.
+    static func bundlePath(in path: String, component: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard let index = parts.firstIndex(where: { $0 == component }) else { return nil }
+        return parts[...index].joined(separator: "/")
+    }
+
+    private static func hasComponent(_ path: String, _ component: String) -> Bool {
+        path.split(separator: "/").contains { $0 == component }
+    }
+
+    /// Pure classification over an ordered list of ancestor executable paths, starting at the peer
+    /// process itself. `isTrustedApp` receives an app bundle path and says whether its signature
+    /// is valid; the default trusts nothing, so tests and callers without a check get neutral labels.
+    public static func classify(ancestorPaths: [String], isTrustedApp: (String) -> Bool = { _ in false }) -> AuthCaller {
         guard let firstPath = ancestorPaths.first, !firstPath.isEmpty else { return .unknown }
         let leafName = (firstPath as NSString).lastPathComponent
         let cleanLeaf = leafName.isEmpty ? nil : leafName
 
         for path in ancestorPaths {
-            if let agent = agentMatchers.first(where: { path.contains($0.pattern) }) {
+            if let agent = agentMatchers.first(where: { hasComponent(path, $0.component) }) {
                 return .aiAgent(name: agent.display, leaf: cleanLeaf)
             }
-            if let term = terminalMatchers.first(where: { path.contains($0.pattern) }) {
-                return .terminal(name: term.display, leaf: cleanLeaf)
+            if let term = terminalMatchers.first(where: { hasComponent(path, $0.component) }) {
+                if let bundle = bundlePath(in: path, component: term.component), isTrustedApp(bundle) {
+                    return .terminal(name: term.display, leaf: cleanLeaf)
+                }
+                break
             }
         }
         if let cleanLeaf {
@@ -122,7 +138,21 @@ public enum AuthCallerClassifier {
             guard let parent = parentPID(of: pid), parent > 1, parent != pid else { break }
             pid = parent
         }
-        return classify(ancestorPaths: paths)
+        return classify(ancestorPaths: paths, isTrustedApp: hasValidSignature)
+    }
+
+    /// A terminal app counts only with a valid signature from Apple or a registered developer
+    /// (`anchor apple generic`); an ad-hoc or broken copy named Terminal.app does not.
+    static func hasValidSignature(bundlePath: String) -> Bool {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: bundlePath) as CFURL, [], &code) == errSecSuccess,
+              let code else { return false }
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        // The executable and its signature only: hashing every resource of a large app would
+        // delay each sudo prompt.
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), requirement) == errSecSuccess
     }
 
     private static func peerPID(of socketFD: Int32) -> pid_t? {

@@ -106,6 +106,7 @@ final class AppModel {
         }
         videoView.isHidden = false
         if session == nil {
+            ClientDevMetrics.install()
             let sink = SwitchableSink(standard: DisplayLayerSink(videoView.displayLayer.sampleBufferRenderer),
                                       metal: videoView.metalRenderer)
             self.sink = sink

@@ -206,4 +206,68 @@ final class AcousticStageTests: XCTestCase {
             .aboveMac
         )
     }
+
+    func testMacHardwareFamilyDetection() {
+        XCTAssertEqual(MacHardwareFamily.detect(modelIdentifier: "com.apple.macmini-m6"), .macMini)
+        XCTAssertEqual(MacHardwareFamily.detect(modelIdentifier: "com.apple.macstudio-m4"), .macStudio)
+        XCTAssertEqual(MacHardwareFamily.detect(modelIdentifier: "com.apple.macbookpro-16-2026"), .macBook)
+        XCTAssertEqual(MacHardwareFamily.detect(modelIdentifier: "com.apple.macpro-2023"), .macPro)
+        XCTAssertEqual(MacHardwareFamily.detect(modelIdentifier: "com.apple.imac-24"), .iMac)
+        XCTAssertEqual(MacHardwareFamily.macMini.displayName, "Mac mini")
+        XCTAssertEqual(MacHardwareFamily.macStudio.sfSymbol, "macstudio.fill")
+    }
+}
+
+/// Review N-2: changing the speaker placement never steps the waveform.
+final class PlacementCrossfadeTests: XCTestCase {
+    private let frames = 4800
+    private let rawSlope = Float(0.4 * 2.0 * Double.pi * 440.0 / 48_000.0)
+
+    private func sine(_ count: Int, offset: Int) -> [Float] {
+        (0..<count).map { Float(0.4 * sin(2.0 * .pi * 440.0 * Double($0 + offset) / 48_000.0)) }
+    }
+
+    /// The largest sample-to-sample jump right after a switch, compared with the steady
+    /// jumps just before it.
+    private func macJump(from: SpeakerPlacement, to: SpeakerPlacement) -> (atSwitch: Float, steady: Float) {
+        var dsp = AcousticStageDSP()
+        var l1 = sine(frames, offset: 0), r1 = l1
+        l1.withUnsafeMutableBufferPointer { lp in r1.withUnsafeMutableBufferPointer { rp in
+            dsp.processMacMirror(left: lp.baseAddress, right: rp.baseAddress, frames: frames, placement: from)
+        } }
+        var l2 = sine(frames, offset: frames), r2 = l2
+        l2.withUnsafeMutableBufferPointer { lp in r2.withUnsafeMutableBufferPointer { rp in
+            dsp.processMacMirror(left: lp.baseAddress, right: rp.baseAddress, frames: frames, placement: to)
+        } }
+        let steady = (frames - 200..<frames - 1).map { abs(l1[$0 + 1] - l1[$0]) }.max() ?? 0
+        let atSwitch = ([abs(l2[0] - l1[frames - 1])] + (0..<480).map { abs(l2[$0 + 1] - l2[$0]) }).max() ?? 0
+        return (atSwitch, steady)
+    }
+
+    func testMacMirrorSwitchesWithoutAStep() {
+        let pairs: [(SpeakerPlacement, SpeakerPlacement)] = [
+            (.aboveMac, .standard), (.standard, .aboveMac), (.aboveMac, .leftOfMac), (.rightOfMac, .standard),
+        ]
+        for (from, to) in pairs {
+            let jump = macJump(from: from, to: to)
+            // Either side's steady slope is the limit; the dry 440 Hz sine moves at most rawSlope per sample.
+            XCTAssertLessThan(jump.atSwitch, max(jump.steady, rawSlope) * 1.2, "\(from) -> \(to)")
+        }
+    }
+
+    func testIPadStageSwitchesWithoutAStep() {
+        for (from, to) in [(SpeakerPlacement.aboveMac, SpeakerPlacement.standard), (.standard, .leftOfMac), (.leftOfMac, .aboveMac)] {
+            var dsp = IPadStageDSP()
+            func block(_ offset: Int) -> [Int16] {
+                sine(frames, offset: offset).flatMap { [Int16(($0 * 32767).rounded()), Int16(($0 * 32767).rounded())] }
+            }
+            let a = dsp.process(block(0), channels: 2, placement: from)
+            let b = dsp.process(block(frames), channels: 2, placement: to)
+            let left = { (x: [Int16]) in stride(from: 0, to: x.count, by: 2).map { Float(x[$0]) } }
+            let la = left(a), lb = left(b)
+            let steady = (frames - 200..<frames - 1).map { abs(la[$0 + 1] - la[$0]) }.max() ?? 0
+            let atSwitch = ([abs(lb[0] - la[frames - 1])] + (0..<480).map { abs(lb[$0 + 1] - lb[$0]) }).max() ?? 0
+            XCTAssertLessThan(atSwitch, max(steady, rawSlope * 32767) * 1.2, "\(from) -> \(to)")
+        }
+    }
 }

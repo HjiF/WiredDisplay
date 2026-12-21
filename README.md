@@ -74,7 +74,7 @@ Install **TestFlight** from the App Store. Open the [WiredDisplay beta invitatio
 
 You can now move a window to your iPad or mirror your Mac. To go wireless, select Wi-Fi on the Mac after pairing by cable. For the **Pro bitrate** option, use a 10 Gb/s USB-C or Thunderbolt cable.
 
-[Detailed setup instructions in English and Indonesian](docs/share/PANDUAN-INSTALASI.txt)
+[Detailed setup instructions in English and Indonesian](docs/share/INSTALLATION-GUIDE.txt)
 
 ## Get help
 

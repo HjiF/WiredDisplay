@@ -70,7 +70,7 @@ BUG-004 to BUG-010 were found by the independent Pass B reviewer (a separate age
 - **Severity:** S3. After stop then start (background, then foreground), a late `.cancelled` or `.failed` from the old listener could overwrite or cancel the new one. The bind was IPv4 only, although which address family the device-side tunnel dials is undocumented. The comment claimed "Wired Only", but other apps on the iPad can also connect to loopback.
 - **Fix:** callbacks carry the listener's identity and are ignored when stale; the listener is restricted to the loopback interface type for both address families; the comment states the real guarantee and points to D-006.
 - **Verification:** compiles for the iOS device SDK only. **Not run on the iPad.**
-- **Open (by design until authentication):** a local app can hold the single connection slot. Fine for an echo probe; must be solved by authentication before input or video use this path.
+- **Closed (D-023):** mutual Ed25519/X25519 + AES-GCM authentication (`SecureChannel`) now rejects unauthenticated local peers before any video or input is accepted.
 
 ## BUG-011 — iPad listener bound "to the loopback interface" never received usbmuxd connections
 - **Severity:** S1 (transport unusable)
@@ -178,6 +178,7 @@ The tap closure was main-actor isolated (defined inside a `@MainActor` class); S
 - **Root cause:** the iPad presents the P3-tagged stream as if it were sRGB (P3 code values without the gamut mapping), so every colour is desaturated. The tags do reach the decoder (unit test `testDisplayP3TagsSurviveTheWire`), so the loss is at presentation.
 - **Fix:** sRGB / BT.709 end to end is the default again; the virtual display is no longer created wide-gamut. `--color p3` keeps the P3 path as an experiment.
 - **Verified (Pass B):** default launch without flags, ratio 0.886; log shows "sRGB tags" and "Display P3 off (sRGB)".
+- **Later fixed (0.5.4, P1-079):** `MetalVideoRenderer` now dynamically switches `CAMetalLayer.colorspace` to Display P3 when the decoded frame carries P3 primaries, restoring accurate wide-gamut Display P3 rendering on iPad.
 
 ## BUG-034 — Colours slightly washed out and blurry/artefacted around coloured UI (S2)
 - **Report (user):** after BUG-033, some effects looked colour-blurry or artefacted when clicking buttons in System Settings.

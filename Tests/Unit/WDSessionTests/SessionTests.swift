@@ -7,6 +7,14 @@ final class MessageCodecTests: XCTestCase {
     private let hello = Hello(role: .client, deviceName: "Test iPad", pixelWidth: 2732, pixelHeight: 2048,
                               scale: 2, maxRefreshHz: 60, codecs: [.h264, .hevc])
 
+    func testCodecSetDecodeLimitFlagsRoundTripInHello() throws {
+        let offered = Hello(role: .client, deviceName: "Test iPad", pixelWidth: 2732, pixelHeight: 2048,
+                            scale: 2, maxRefreshHz: 60, codecs: [.h264, .hevc, .no444, .no10Bit])
+        let decoded = try SessionCodec.decodeControl(SessionCodec.encode(.hello(offered)))
+        guard case .hello(let parsed) = decoded else { return XCTFail("expected hello") }
+        XCTAssertEqual(parsed.codecs, offered.codecs)
+    }
+
     func testControlRoundTrips() throws {
         let messages: [ControlMessage] = [
             .hello(hello),

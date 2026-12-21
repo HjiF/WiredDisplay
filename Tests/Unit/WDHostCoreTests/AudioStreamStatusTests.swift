@@ -7,7 +7,7 @@ final class AudioStreamStatusTests: XCTestCase {
             iPadSpeakerEnabled: true,
             driverLoaded: false,
             microphonePermission: true,
-            macOutputIsIPad: false
+            macOutputIsIPad: true
         ))
     }
 

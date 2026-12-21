@@ -979,28 +979,28 @@ struct WhatsNewSheet: View {
 
     private let items: [FeatureItem] = [
         FeatureItem(
-            id: "scaling",
+            id: "display",
+            symbol: "rectangle.on.rectangle",
+            title: "Arrange or Mirror Your Display",
+            detail: "In Display settings on your Mac, drag the iPad to match your desk or turn on Mirror Main Display."
+        ),
+        FeatureItem(
+            id: "motion",
             symbol: "sparkles.rectangle.stack",
-            title: "Sharper Display Sizes",
-            detail: "Five Sidecar-style sizes, with exact 1:1 pixels on iPad Pro 13-inch and 11-inch iPads."
+            title: "Smoother Motion",
+            detail: "Scrolling is smoother over USB-C at 60 Hz. The iPad clears the previous picture when you disconnect."
         ),
         FeatureItem(
-            id: "consent",
-            symbol: "hand.raised",
-            title: "Camera & Microphone Stay With One Mac",
-            detail: "They work only for the Mac you turned them on for and stop when WiredDisplay leaves the screen. Files go only to the device you chose."
+            id: "audio",
+            symbol: "speaker.wave.2",
+            title: "Position Your Speakers",
+            detail: "When you use both speakers, move the iPad in Audio settings to match where it sits on your desk."
         ),
         FeatureItem(
-            id: "welcome",
-            symbol: "sparkles",
-            title: "Simpler Welcome",
-            detail: "A cleaner welcome and a single Connect screen."
-        ),
-        FeatureItem(
-            id: "steady",
+            id: "privacy",
             symbol: "checkmark.shield",
-            title: "Steadier Picture & Sound",
-            detail: "Accurate 10-bit color, and the stream recovers by itself after a stall."
+            title: "More Private Connections",
+            detail: "Your iPad uses a changing identifier for Wi-Fi discovery. Your Mac marks files received from the iPad as downloads."
         )
     ]
 

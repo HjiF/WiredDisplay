@@ -92,8 +92,12 @@ final class CodecRoundTripTests: XCTestCase {
         defer { VTDecompressionSessionInvalidate(decoder) }
 
         final class Output: @unchecked Sendable {
-            var status: OSStatus = -1
-            var width = 0
+            private let lock = NSLock()
+            private var _status: OSStatus = -1
+            private var _width = 0
+            func set(status: OSStatus, width: Int) { lock.withLock { _status = status; _width = width } }
+            var status: OSStatus { lock.withLock { _status } }
+            var width: Int { lock.withLock { _width } }
         }
         var decoded = 0
         for (offset, unit) in received[start...].enumerated() {
@@ -103,8 +107,7 @@ final class CodecRoundTripTests: XCTestCase {
             // Synchronous decode (no async flag): the handler runs before return.
             let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
                 status, _, buffer, _, _ in
-                output.status = status
-                output.width = buffer.map(CVPixelBufferGetWidth) ?? 0
+                output.set(status: status, width: buffer.map(CVPixelBufferGetWidth) ?? 0)
             }
             XCTAssertEqual(status, noErr)
             VTDecompressionSessionWaitForAsynchronousFrames(decoder)
@@ -134,7 +137,20 @@ final class CodecRoundTripTests: XCTestCase {
 
     private func encode(codec: VideoCodecKind, width: Int, height: Int, frames: Int,
                         keyframeEvery: Int, displayP3: Bool = false) throws -> [AccessUnit] {
-        final class Box: @unchecked Sendable { var samples: [CMSampleBuffer] = [] }
+        // The encoder calls back on its own thread: every access goes through the lock (CR-003),
+        // and a failed or missing frame fails the test instead of vanishing (CR-002).
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _samples: [CMSampleBuffer] = []
+            private var _failures: [OSStatus] = []
+            func record(status: OSStatus, sample: CMSampleBuffer?) {
+                lock.withLock {
+                    if status == noErr, let sample { _samples.append(sample) } else { _failures.append(status) }
+                }
+            }
+            var samples: [CMSampleBuffer] { lock.withLock { _samples } }
+            var failures: [OSStatus] { lock.withLock { _failures } }
+        }
         let box = Box()
         var session: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -167,12 +183,16 @@ final class CodecRoundTripTests: XCTestCase {
             let result = VTCompressionSessionEncodeFrame(
                 encoder, imageBuffer: buffer, presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: 60),
                 duration: .invalid, frameProperties: properties, infoFlagsOut: nil) { status, _, sample in
-                    if status == noErr, let sample { box.samples.append(sample) }
+                    box.record(status: status, sample: sample)
                 }
             XCTAssertEqual(result, noErr)
             VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
         }
-        return try box.samples.map { sample in
+        VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
+        XCTAssertEqual(box.failures, [], "encoder reported failed frames")
+        let samples = box.samples
+        XCTAssertEqual(samples.count, frames, "every input frame must come out of the encoder")
+        return try samples.map { sample in
             let unit = try SampleBuffers.accessUnit(from: sample, codec: codec)
             let fast = try SampleBuffers.annexBPayload(from: sample, codec: codec)
             XCTAssertEqual(fast.isKeyframe, unit.isKeyframe)
