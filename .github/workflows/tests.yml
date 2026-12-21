@@ -20,6 +20,8 @@ jobs:
         run: swift build
       - name: Unit tests
         run: swift test
+      - name: Script tests (macOS)
+        run: python3 -m unittest discover -s Tests/Scripts
       - name: Protocol vectors match their generator
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"

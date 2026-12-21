@@ -3,6 +3,7 @@ iPad key only from a cache file the user alone can write. The verifier runs with
 ad-hoc signed fixtures; nothing is installed."""
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ def sign(path: Path):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("codesign"), "requires macOS codesign")
 class VerifyAuthModulesTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

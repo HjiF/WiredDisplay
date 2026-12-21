@@ -41,7 +41,7 @@ ROOT="$STAGE/WiredDisplay"
 mkdir -p "$ROOT" dist
 
 # Host app, built and signed by the regular script into the staging folder.
-INSTALL_DIR="$ROOT" WD_AUDIO_DEXT="${WD_AUDIO_DEXT:-0}" WD_TELEMETRY_DEFAULT="${WD_TELEMETRY_DEFAULT:-0}" ./scripts/build-host-app.sh >/dev/null
+INSTALL_DIR="$ROOT" WD_TELEMETRY_DEFAULT="${WD_TELEMETRY_DEFAULT:-0}" WD_AUDIO_DEXT="${WD_AUDIO_DEXT:-0}" ./scripts/build-host-app.sh >/dev/null
 if [[ "${WD_AUDIO_DEXT:-0}" == "1" ]]; then
     DEXT_BUNDLE="$ROOT/WiredDisplayHost.app/Contents/Library/SystemExtensions/app.wireddisplay.host.audio.dext"
     if [[ ! -d "$DEXT_BUNDLE" ]]; then
