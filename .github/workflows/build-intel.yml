@@ -1,0 +1,29 @@
+name: Build Intel WiredDisplayHost
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Host App
+        run: |
+          chmod +x scripts/build-host-app.sh
+          ./scripts/build-host-app.sh
+
+      - name: Package App
+        run: |
+          APP_PATH=$(find . -name "WiredDisplayHost.app" -type d | head -n 1)
+          echo "Found app at: $APP_PATH"
+          mkdir -p output
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" output/WiredDisplayHost-Intel.zip
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiredDisplayHost-Intel
+          path: output/WiredDisplayHost-Intel.zip
