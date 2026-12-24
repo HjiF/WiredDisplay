@@ -24,10 +24,8 @@ jobs:
 
       - name: Package App
         run: |
-          APP_PATH=$(find . -name "WiredDisplayHost.app" -type d | head -n 1)
-          echo "Found app at: $APP_PATH"
           mkdir -p output
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" output/WiredDisplayHost-Intel.zip
+          ditto -c -k --sequesterRsrc --keepParent "/Applications/WiredDisplayHost.app" output/WiredDisplayHost-Intel.zip
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
