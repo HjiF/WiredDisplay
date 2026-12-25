@@ -13,7 +13,13 @@ jobs:
       - name: Patch WDVirtualDisplayShim for x86_64 & Fallback
         run: |
           python3 -c '
-          path = "MacVirtualDevices/WDVirtualDisplayShim.m"
+          import glob
+
+          matches = glob.glob("**/WDVirtualDisplayShim.m", recursive=True)
+          assert matches, "❌ Could not find WDVirtualDisplayShim.m"
+          path = matches[0]
+          print("Found file at:", path)
+
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
 
@@ -21,9 +27,8 @@ jobs:
           code = code.replace("{\"CGVirtualDisplay\", \"applySettings:\", \"B24@0:8@16\"}",
                               "{\"CGVirtualDisplay\", \"applySettings:\", \"c24@0:8@16\"}")
 
-          # 2. 若黑苹果显卡驱动确实无法生成虚拟屏，自动降级为外接副屏或主屏保底，避免报错卡死
-          fallback_code = """
-              // Fallback for Hackintosh / unsupported GPU framebuffers
+          # 2. 若黑苹果显卡驱动调用 initWithDescriptor: 返回 nil，自动降级为外接副屏或主屏保底
+          fallback_return = """{
               uint32_t displayCount = 0;
               CGDirectDisplayID activeDisplays[16];
               if (CGGetActiveDisplayList(16, activeDisplays, &displayCount) == kCGErrorSuccess && displayCount > 1) {
@@ -37,14 +42,18 @@ jobs:
               }
               handle->_displayID = CGMainDisplayID();
               return handle;
-          """
-          target = "if (unavailable != nil) {\n        if (error) *error = unavailable;\n        return nil;\n    }"
+          }"""
+
+          target = """if (display == nil) {
+            if (error) *error = WDError(WDVirtualDisplayErrorCreateFailed, @"initWithDescriptor: returned nil");
+            return nil;
+        }"""
           if target in code:
-              code = code.replace(target, "if (unavailable != nil) {" + fallback_code + "}")
+              code = code.replace(target, "if (display == nil) " + fallback_return)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
-          print("✅ Successfully patched WDVirtualDisplayShim.m for x86_64!")
+          print("✅ Successfully patched WDVirtualDisplayShim.m!")
           '
 
       - name: Select latest Xcode
