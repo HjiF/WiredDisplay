@@ -10,13 +10,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Patch WDVirtualDisplayShim for x86_64 & Fallback
+      - name: Patch WDVirtualDisplayShim for x86_64 and Fallback
         run: |
-          python3 -c '
+          python3 - << 'EOF'
           import glob
 
           matches = glob.glob("**/WDVirtualDisplayShim.m", recursive=True)
-          assert matches, "❌ Could not find WDVirtualDisplayShim.m"
+          assert matches, "Could not find WDVirtualDisplayShim.m"
           path = matches[0]
           print("Found file at:", path)
 
@@ -24,37 +24,41 @@ jobs:
               code = f.read()
 
           # 1. 修复 x86_64 下 BOOL 类型编码为 c24@0:8@16 的拦截
-          code = code.replace("{\"CGVirtualDisplay\", \"applySettings:\", \"B24@0:8@16\"}",
-                              "{\"CGVirtualDisplay\", \"applySettings:\", \"c24@0:8@16\"}")
+          code = code.replace('{"CGVirtualDisplay", "applySettings:", "B24@0:8@16"}',
+                              '{"CGVirtualDisplay", "applySettings:", "c24@0:8@16"}')
 
           # 2. 若黑苹果显卡驱动调用 initWithDescriptor: 返回 nil，自动降级为外接副屏或主屏保底
-          fallback_return = """{
-              uint32_t displayCount = 0;
-              CGDirectDisplayID activeDisplays[16];
-              if (CGGetActiveDisplayList(16, activeDisplays, &displayCount) == kCGErrorSuccess && displayCount > 1) {
-                  CGDirectDisplayID mainID = CGMainDisplayID();
-                  for (uint32_t i = 0; i < displayCount; i++) {
-                      if (activeDisplays[i] != mainID) {
-                          handle->_displayID = activeDisplays[i];
-                          return handle;
-                      }
-                  }
-              }
-              handle->_displayID = CGMainDisplayID();
-              return handle;
-          }"""
+          fallback = (
+              '{\n'
+              '    uint32_t displayCount = 0;\n'
+              '    CGDirectDisplayID activeDisplays[16];\n'
+              '    if (CGGetActiveDisplayList(16, activeDisplays, &displayCount) == kCGErrorSuccess && displayCount > 1) {\n'
+              '        CGDirectDisplayID mainID = CGMainDisplayID();\n'
+              '        for (uint32_t i = 0; i < displayCount; i++) {\n'
+              '            if (activeDisplays[i] != mainID) {\n'
+              '                handle->_displayID = activeDisplays[i];\n'
+              '                return handle;\n'
+              '            }\n'
+              '        }\n'
+              '    }\n'
+              '    handle->_displayID = CGMainDisplayID();\n'
+              '    return handle;\n'
+              '}'
+          )
 
-          target = """if (display == nil) {
-            if (error) *error = WDError(WDVirtualDisplayErrorCreateFailed, @"initWithDescriptor: returned nil");
-            return nil;
-        }"""
+          target = (
+              'if (display == nil) {\n'
+              '            if (error) *error = WDError(WDVirtualDisplayErrorCreateFailed, @"initWithDescriptor: returned nil");\n'
+              '            return nil;\n'
+              '        }'
+          )
           if target in code:
-              code = code.replace(target, "if (display == nil) " + fallback_return)
+              code = code.replace(target, 'if (display == nil) ' + fallback)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
-          print("✅ Successfully patched WDVirtualDisplayShim.m!")
-          '
+          print("Successfully patched WDVirtualDisplayShim.m!")
+          EOF
 
       - name: Select latest Xcode
         run: |
