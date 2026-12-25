@@ -10,24 +10,21 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Patch WDVirtualDisplayShim for x86_64 and Fallback
+      - name: Patch WDVirtualDisplayShim and Audio Script for x86_64
         run: |
           python3 - << 'EOF'
           import glob
 
+          # 1. 修复虚拟显示器 x86_64 ABI 拦截并添加保底逻辑
           matches = glob.glob("**/WDVirtualDisplayShim.m", recursive=True)
           assert matches, "Could not find WDVirtualDisplayShim.m"
           path = matches[0]
-          print("Found file at:", path)
-
           with open(path, "r", encoding="utf-8") as f:
               code = f.read()
 
-          # 1. 修复 x86_64 下 BOOL 类型编码为 c24@0:8@16 的拦截
           code = code.replace('{"CGVirtualDisplay", "applySettings:", "B24@0:8@16"}',
                               '{"CGVirtualDisplay", "applySettings:", "c24@0:8@16"}')
 
-          # 2. 若黑苹果显卡驱动调用 initWithDescriptor: 返回 nil，自动降级为外接副屏或主屏保底
           fallback = (
               '{\n'
               '    uint32_t displayCount = 0;\n'
@@ -45,7 +42,6 @@ jobs:
               '    return handle;\n'
               '}'
           )
-
           target = (
               'if (display == nil) {\n'
               '            if (error) *error = WDError(WDVirtualDisplayErrorCreateFailed, @"initWithDescriptor: returned nil");\n'
@@ -57,7 +53,15 @@ jobs:
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(code)
-          print("Successfully patched WDVirtualDisplayShim.m!")
+
+          # 2. 替换音频驱动构建脚本里的 arm64 为 x86_64
+          audio_script = "scripts/build-audio-driver.sh"
+          with open(audio_script, "r", encoding="utf-8") as f:
+              acode = f.read()
+          acode = acode.replace("arm64", "x86_64")
+          with open(audio_script, "w", encoding="utf-8") as f:
+              f.write(acode)
+          print("Successfully patched both Display Shim and Audio Script for x86_64!")
           EOF
 
       - name: Select latest Xcode
@@ -67,10 +71,18 @@ jobs:
           sudo xcode-select -s "$LATEST_XCODE"
           xcodebuild -version
 
-      - name: Build Host App
+      - name: Build Host App & Intel Audio Driver
         run: |
-          chmod +x scripts/build-host-app.sh
+          chmod +x scripts/build-host-app.sh scripts/build-audio-driver.sh
           ./scripts/build-host-app.sh
+          ./scripts/build-audio-driver.sh
+          # 将编好的 x86_64 音频驱动覆盖替换进 App 包内
+          AUDIO_BUNDLE=$(find /var/folders -name "WiredDisplayAudio.driver" -type d 2>/dev/null | head -n 1)
+          if [ -n "$AUDIO_BUNDLE" ]; then
+            echo "Replacing bundled audio driver with x86_64 version from: $AUDIO_BUNDLE"
+            rm -rf "/Applications/WiredDisplayHost.app/Contents/Resources/Audio/WiredDisplayAudio.driver"
+            cp -R "$AUDIO_BUNDLE" "/Applications/WiredDisplayHost.app/Contents/Resources/Audio/WiredDisplayAudio.driver"
+          fi
 
       - name: Package App
         run: |
