@@ -10,10 +10,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Patch WDVirtualDisplayShim and Audio Script for x86_64
+      - name: Patch for x86_64, Audio Driver, and 200Mbps USB 2.0 Unlock
         run: |
           python3 - << 'EOF'
-          import glob
+          import glob, re
 
           # 1. 修复虚拟显示器 x86_64 ABI 拦截并添加保底逻辑
           matches = glob.glob("**/WDVirtualDisplayShim.m", recursive=True)
@@ -61,7 +61,24 @@ jobs:
           acode = acode.replace("arm64", "x86_64")
           with open(audio_script, "w", encoding="utf-8") as f:
               f.write(acode)
-          print("Successfully patched both Display Shim and Audio Script for x86_64!")
+
+          # 3. 解锁 USB 2.0 (480 Mb/s) 下的 Pro Bitrate (200 Mb/s) 限制
+          for swift_file in glob.glob("**/*.swift", recursive=True):
+              with open(swift_file, "r", encoding="utf-8") as f:
+                  scode = f.read()
+              orig = scode
+              # 将判断 USB 3.0 (5000 Mbps / 5_000_000_000 bps) 的阈值放宽到 USB 2.0 (480 Mbps)
+              scode = scode.replace("5_000_000_000", "480_000_000")
+              scode = scode.replace("5000_000_000", "480_000_000")
+              scode = re.sub(r'(linkSpeedMbps\s*>=\s*)5000\b', r'\g<1>480', scode)
+              scode = re.sub(r'(speedMbps\s*>=\s*)5000\b', r'\g<1>480', scode)
+              scode = re.sub(r'(usbSpeedMbps\s*>=\s*)5000\b', r'\g<1>480', scode)
+              if scode != orig:
+                  print("Patched USB speed threshold in:", swift_file)
+                  with open(swift_file, "w", encoding="utf-8") as f:
+                      f.write(scode)
+
+          print("All patches applied successfully!")
           EOF
 
       - name: Select latest Xcode
@@ -76,7 +93,6 @@ jobs:
           chmod +x scripts/build-host-app.sh scripts/build-audio-driver.sh
           ./scripts/build-host-app.sh
           ./scripts/build-audio-driver.sh
-          # 将编好的 x86_64 音频驱动覆盖替换进 App 包内
           AUDIO_BUNDLE=$(find /var/folders -name "WiredDisplayAudio.driver" -type d 2>/dev/null | head -n 1)
           if [ -n "$AUDIO_BUNDLE" ]; then
             echo "Replacing bundled audio driver with x86_64 version from: $AUDIO_BUNDLE"
@@ -87,10 +103,10 @@ jobs:
       - name: Package App
         run: |
           mkdir -p output
-          ditto -c -k --sequesterRsrc --keepParent "/Applications/WiredDisplayHost.app" output/WiredDisplayHost-Intel.zip
+          ditto -c -k --sequesterRsrc --keepParent "/Applications/WiredDisplayHost.app" output/WiredDisplayHost-Intel-200Mbps.zip
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WiredDisplayHost-Intel
-          path: output/WiredDisplayHost-Intel.zip
+          name: WiredDisplayHost-Intel-200Mbps
+          path: output/WiredDisplayHost-Intel-200Mbps.zip
